@@ -12,6 +12,11 @@ where the player is looking now, not where they looked when the frame
 was rendered. Input-to-photon latency drops by the render-to-present
 gap.
 
+On an RX 9070 XT at 1440p, Pass 3 takes `0.065 ms` (`0.5%` FPS cost in
+Quake II RTX, `0.8%` in vkQuake) and Pass 0+1 takes `0.205 ms`.
+Because it runs after rendering finishes, it stacks with render-queue
+reducers such as AMD Anti-Lag 2, NVIDIA Reflex, and Intel XeLL.
+
 ## Passes
 
 Four HLSL compute passes in `warppulse_core/kernels/shaders/`:
