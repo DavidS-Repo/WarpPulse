@@ -454,6 +454,14 @@ struct D3D12WarpPulseBackend::Impl {
  rdna4 = (desc.VendorId == 0x1002u && desc.DeviceId >= 0x7550u && desc.DeviceId <= 0x759Fu);
  gpuArch = classifyArch(static_cast<uint16_t>(desc.VendorId), static_cast<uint16_t>(desc.DeviceId));
  archFeatures.int64ShaderOps = true; archFeatures.highestShaderModel = 0x6600u;
+ archFeatures.subgroupSize = opt1.WaveLaneCountMin;
+ if (const char* emu = std::getenv("WARPPULSE_EMULATE_GFX")) {
+  if (std::strcmp(emu, "gfx9") == 0) { gpuArch = WarpPulseGpuArch::Rdna1_Gfx9; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx10") == 0) { gpuArch = WarpPulseGpuArch::Rdna2_Gfx10; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx11") == 0) { gpuArch = WarpPulseGpuArch::Rdna3_Gfx11; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx12") == 0) { gpuArch = WarpPulseGpuArch::Rdna4_Gfx12; archFeatures.subgroupSize = 64; }
+  else if (std::strcmp(emu, "generic") == 0) { gpuArch = WarpPulseGpuArch::NonAmd; archFeatures.subgroupSize = 32; }
+ }
  } else {
  adapterName = fallbackName;
  rdna4 = false;
@@ -545,6 +553,17 @@ struct D3D12WarpPulseBackend::Impl {
  rdna4 = (desc.VendorId == 0x1002u && desc.DeviceId >= 0x7550u && desc.DeviceId <= 0x759Fu);
  gpuArch = classifyArch(static_cast<uint16_t>(desc.VendorId), static_cast<uint16_t>(desc.DeviceId));
  archFeatures.int64ShaderOps = true; archFeatures.highestShaderModel = 0x6600u;
+ D3D12_FEATURE_DATA_D3D12_OPTIONS1 extOpts1{};
+ if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &extOpts1, sizeof(extOpts1)))) {
+  archFeatures.subgroupSize = extOpts1.WaveLaneCountMin;
+ }
+ if (const char* emu = std::getenv("WARPPULSE_EMULATE_GFX")) {
+  if (std::strcmp(emu, "gfx9") == 0) { gpuArch = WarpPulseGpuArch::Rdna1_Gfx9; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx10") == 0) { gpuArch = WarpPulseGpuArch::Rdna2_Gfx10; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx11") == 0) { gpuArch = WarpPulseGpuArch::Rdna3_Gfx11; archFeatures.subgroupSize = 32; }
+  else if (std::strcmp(emu, "gfx12") == 0) { gpuArch = WarpPulseGpuArch::Rdna4_Gfx12; archFeatures.subgroupSize = 64; }
+  else if (std::strcmp(emu, "generic") == 0) { gpuArch = WarpPulseGpuArch::NonAmd; archFeatures.subgroupSize = 32; }
+ }
  }
  }
  }
