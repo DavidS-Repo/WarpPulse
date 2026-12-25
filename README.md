@@ -27,6 +27,18 @@ Four HLSL compute passes in `warppulse_core/kernels/shaders/`:
 `cs_6_6` DXIL, SPIR-V vulkan1.2 or vulkan1.3. The host picks the
 variant by PCI ID and feature probing.
 
+## Supported architectures
+
+| Tier | Architecture | Wave size | DXIL | SPIR-V | Test status |
+|---|---|---:|---|---|---|
+| `gfx12` | RDNA 4 | 64 | `cs_6_6` | `vulkan1.3` | Measured on RX 9070 XT |
+| `gfx11` | RDNA 3 | 32 | `cs_6_6` | `vulkan1.3` | Compile- and emulation-tested |
+| `gfx10` | RDNA 2 | 32 | `cs_6_6` | `vulkan1.2` | Compile- and emulation-tested |
+| `gfx9` | RDNA 1 | 32 | `cs_6_6` | `vulkan1.2` | Compile- and emulation-tested |
+
+`dxc` compiles each pass per architecture tier. The host selects the
+variant at init from PCI ID and feature probing.
+
 ## Build
 
 Visual Studio 2022 BuildTools (MSVC x64), CMake 3.20+, Ninja, and
@@ -45,8 +57,9 @@ Output: four DLLs in `build\out\dist\` — `warppulse.dll`,
 
 ## Use
 
-See `docs/INTEGRATION.md`. The quickest path is the single-header
-C99/C++ SDK in `warppulse/include/warppulse_sdk.h` (3 calls):
+See the [integration guide](docs/INTEGRATION.md). The quickest path is
+the single-header C99/C++ SDK in
+[warppulse_sdk.h](warppulse/include/warppulse_sdk.h) (3 calls):
 
 1. `WarpPulse_CreateVk` or `WarpPulse_CreateD3D12`
 2. `WarpPulse_SubmitVkAsync`, `WarpPulse_RecordVk`, or `WarpPulse_RecordD3D12`
@@ -55,6 +68,16 @@ C99/C++ SDK in `warppulse/include/warppulse_sdk.h` (3 calls):
 The low-level feature API (`WarpPulse_InitExternal*`,
 `WarpPulse_CreateFeature`, `WarpPulse_EvaluateFeatureNative`) is also
 exported from `warppulse.dll`.
+
+## Docs and samples
+
+- [Integration guide](docs/INTEGRATION.md)
+- [Architecture and benchmarks](docs/ARCHITECTURE.md)
+- [Single-header C99/C++ SDK](warppulse/include/warppulse_sdk.h)
+- [Minimal C99 sample](samples/sdk_minimal/README.md)
+- [dist consumer sample](samples/dist_consumer/README.md)
+- [Present loop sample](samples/present_loop/README.md)
+- [Windows 11 toolchain and Quake II RTX benchmark tools](tools/README.md)
 
 ## Layout
 
@@ -71,4 +94,4 @@ tools/              Windows 11 tool installer and Q2RTX A/B bench setup
 
 ## License
 
-MIT + NO CLAUDE (MITNC-1.0) — see `LICENSE`.
+MIT + NO CLAUDE (MITNC-1.0) — see [LICENSE](LICENSE).
