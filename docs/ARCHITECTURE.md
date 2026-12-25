@@ -48,12 +48,18 @@ newest input (matrix B) --------------------------> warp delta A to B
 | `gfx10` | AMD RDNA 2 | 32 | `cs_6_6` | `vulkan1.2` | Not yet |
 | `gfx9` | AMD RDNA 1 | 32 | `cs_6_6` | `vulkan1.2` | Not yet |
 | `generic` | NVIDIA Pascal-Blackwell (`sm_61`-`sm_120`) | 32 | `cs_6_6` | `vulkan1.3` | Not yet |
+| `generic` | Intel DG1 / Arc Alchemist (`Xe-LP` / `Xe-HPG`) | 8-32 | `cs_6_6` | `vulkan1.3` | Not yet |
+| `generic` | Intel Arc Battlemage (`Xe2-HPG`) | 16-32 | `cs_6_6` | `vulkan1.3` | Not yet |
 
 64-bit atomics need SM 6.6+, so every tier uses `cs_6_6`.
 `arch_manifest.json` lists the required features per variant. NVIDIA
-10-50 series GPUs use the `generic` tier with runtime probing for
-`shaderInt64`, `shaderBufferInt64Atomics`, and
+10-50 series and Intel discrete GPUs use the `generic` tier with
+runtime probing for `shaderInt64`, `shaderBufferInt64Atomics`, and
 `shaderStorageImageWriteWithoutFormat`. No CUDA dependency is needed.
+Pass 1 (`WaveActiveAllTrue`) does not assume 64-lane subgroups, which
+keeps it safe on Battlemage (16 or 32 lanes). None of the four passes
+use FP64 or shared local memory (SLM), and Pass 3 uses no global
+atomics.
 
 ## Measured performance (RX 9070 XT)
 

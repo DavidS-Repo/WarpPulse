@@ -39,6 +39,13 @@ WarpPulseNvidiaArch classifyNvidiaArch(uint16_t vendorId, uint16_t deviceId) noe
  return WarpPulseNvidiaArch::Blackwell_Sm120;
  return WarpPulseNvidiaArch::Unknown;
 }
+WarpPulseIntelArch classifyIntelArch(uint16_t vendorId, uint16_t deviceId) noexcept {
+ if (vendorId != 0x8086u) return WarpPulseIntelArch::Unknown;
+ if (deviceId >= 0x4905u && deviceId <= 0x490Fu) return WarpPulseIntelArch::Dg1_XeLp;
+ if (deviceId >= 0x5690u && deviceId <= 0x56CFu) return WarpPulseIntelArch::Alchemist_XeHpg;
+ if (deviceId >= 0xE200u && deviceId <= 0xE22Fu) return WarpPulseIntelArch::Battlemage_Xe2Hpg;
+ return WarpPulseIntelArch::Unknown;
+}
 uint32_t waveSizeFor(WarpPulseGpuArch a) noexcept {
  switch (a) {
  case WarpPulseGpuArch::Rdna4_Gfx12: return 64u;
@@ -52,7 +59,9 @@ uint32_t effectiveWaveSize(const WarpPulseGpuDesc& d) noexcept {
  const uint32_t amdWave = waveSizeFor(classifyArch(d));
  if (amdWave != 0u) return amdWave;
  if (d.vendorId == 0x10DEu) return 32u;
- return d.features.subgroupSize;
+ if (d.features.subgroupSize != 0u) return d.features.subgroupSize;
+ if (d.vendorId == 0x8086u && classifyIntelArch(d.vendorId, d.deviceId) != WarpPulseIntelArch::Unknown) return 16u;
+ return 0u;
 }
 bool hasNative64BitAtomics(const WarpPulseGpuDesc& d) noexcept {
  if (d.features.int64ShaderOps) return true;

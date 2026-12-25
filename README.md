@@ -1,6 +1,6 @@
 # WarpPulse
 
-Late warp for AMD and NVIDIA GPUs. D3D12, D3D11-on-12, and Vulkan 1.3.
+Late warp for AMD, NVIDIA, and Intel GPUs. D3D12, D3D11-on-12, and Vulkan 1.3.
 Written from scratch in C++20 and HLSL.
 
 ## What it does
@@ -40,12 +40,16 @@ variant by PCI ID and feature probing.
 | NVIDIA Ampere (`sm_86`, RTX 30 series) | `generic` | 32 | Not yet |
 | NVIDIA Ada (`sm_89`, RTX 40 series) | `generic` | 32 | Not yet |
 | NVIDIA Blackwell (`sm_120`, RTX 50 series) | `generic` | 32 | Not yet |
+| Intel DG1 (`Xe-LP`, Iris Xe MAX / Desktop) | `generic` | 8-32 | Not yet |
+| Intel Arc Alchemist (`Xe-HPG`, A-series) | `generic` | 8-32 | Not yet |
+| Intel Arc Battlemage (`Xe2-HPG`, B-series) | `generic` | 16-32 | Not yet |
 
 `dxc` compiles each pass per tier (`cs_6_6` DXIL, `vulkan1.2` or
 `vulkan1.3` SPIR-V). The host picks the variant from PCI ID and
 runtime feature probing (`shaderInt64`, `shaderBufferInt64Atomics`,
-`shaderStorageImageWriteWithoutFormat`). All NVIDIA 10-50 series GPUs
-use the `generic` tier with zero CUDA dependency.
+`shaderStorageImageWriteWithoutFormat`). All NVIDIA 10-50 series and
+Intel discrete GPUs (DG1, Arc A-series, Arc B-series) use the
+`generic` tier with zero CUDA dependency.
 
 Reports from untested GPUs are welcome. Open an issue with your
 `gpu_bench_tests` output or [Quake II RTX](tools/README.md) PresentMon
