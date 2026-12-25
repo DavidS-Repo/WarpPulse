@@ -435,12 +435,19 @@ struct VulkanWarpPulseBackend::Impl {
  rdna4 = (props.vendorID == 0x1002u && props.deviceID >= 0x7550u && props.deviceID <= 0x759Fu);
  gpuArch = classifyArch(static_cast<uint16_t>(props.vendorID), static_cast<uint16_t>(props.deviceID));
  archFeatures.shaderInt64 = true; archFeatures.shaderBufferInt64Atomics = true;
- archFeatures.subgroupSize = 0;
+ VkPhysicalDeviceSubgroupProperties subProps{};
+ subProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+ VkPhysicalDeviceProperties2 props2{};
+ props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+ props2.pNext = &subProps;
+ vkGetPhysicalDeviceProperties2(pd, &props2);
+ archFeatures.subgroupSize = subProps.subgroupSize;
  if (const char* emu = std::getenv("WARPPULSE_EMULATE_GFX")) {
   if (std::strcmp(emu, "gfx9") == 0) { gpuArch = WarpPulseGpuArch::Rdna1_Gfx9; archFeatures.subgroupSize = 32; }
   else if (std::strcmp(emu, "gfx10") == 0) { gpuArch = WarpPulseGpuArch::Rdna2_Gfx10; archFeatures.subgroupSize = 32; }
   else if (std::strcmp(emu, "gfx11") == 0) { gpuArch = WarpPulseGpuArch::Rdna3_Gfx11; archFeatures.subgroupSize = 32; }
   else if (std::strcmp(emu, "gfx12") == 0) { gpuArch = WarpPulseGpuArch::Rdna4_Gfx12; archFeatures.subgroupSize = 64; }
+  else if (std::strcmp(emu, "generic") == 0) { gpuArch = WarpPulseGpuArch::NonAmd; archFeatures.subgroupSize = 32; }
  }
  archFeatures.maxComputeWorkGroupSize = props.limits.maxComputeWorkGroupSize[0];
  archFeatures.maxComputeWorkGroupInvocations = props.limits.maxComputeWorkGroupInvocations;
@@ -514,7 +521,6 @@ struct VulkanWarpPulseBackend::Impl {
  rdna4 = (props.vendorID == 0x1002u && props.deviceID >= 0x7550u && props.deviceID <= 0x759Fu);
  gpuArch = classifyArch(static_cast<uint16_t>(props.vendorID), static_cast<uint16_t>(props.deviceID));
  archFeatures.shaderInt64 = feat2.features.shaderInt64; archFeatures.shaderBufferInt64Atomics = vk12Feat.shaderBufferInt64Atomics;
- archFeatures.subgroupSize = 0;
  archFeatures.maxComputeWorkGroupSize = props.limits.maxComputeWorkGroupSize[0];
  archFeatures.maxComputeWorkGroupInvocations = props.limits.maxComputeWorkGroupInvocations;
  timestampPeriodNs = props.limits.timestampPeriod;

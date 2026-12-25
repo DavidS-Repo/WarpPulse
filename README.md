@@ -1,6 +1,6 @@
 # WarpPulse
 
-Late warp for AMD GPUs. D3D12, D3D11-on-12, and Vulkan 1.3.
+Late warp for AMD and NVIDIA GPUs. D3D12, D3D11-on-12, and Vulkan 1.3.
 Written from scratch in C++20 and HLSL.
 
 ## What it does
@@ -29,15 +29,27 @@ variant by PCI ID and feature probing.
 
 ## Supported architectures
 
-| Tier | Architecture | Wave size | DXIL | SPIR-V | Test status |
-|---|---|---:|---|---|---|
-| `gfx12` | RDNA 4 | 64 | `cs_6_6` | `vulkan1.3` | Measured on RX 9070 XT |
-| `gfx11` | RDNA 3 | 32 | `cs_6_6` | `vulkan1.3` | Compile- and emulation-tested |
-| `gfx10` | RDNA 2 | 32 | `cs_6_6` | `vulkan1.2` | Compile- and emulation-tested |
-| `gfx9` | RDNA 1 | 32 | `cs_6_6` | `vulkan1.2` | Compile- and emulation-tested |
+| GPU architecture | Shader tier | Wave / warp | Hardware tested |
+|---|---|---:|---|
+| AMD RDNA 4 (`gfx12`, RX 9000) | `gfx12` | 64 | Yes (RX 9070 XT) |
+| AMD RDNA 3 (`gfx11`, RX 7000) | `gfx11` | 32 | Not yet |
+| AMD RDNA 2 (`gfx10`, RX 6000) | `gfx10` | 32 | Not yet |
+| AMD RDNA 1 (`gfx9`, RX 5000) | `gfx9` | 32 | Not yet |
+| NVIDIA Pascal (`sm_61`, GTX 10 series) | `generic` | 32 | Not yet |
+| NVIDIA Turing (`sm_75`, RTX 20 / GTX 16) | `generic` | 32 | Not yet |
+| NVIDIA Ampere (`sm_86`, RTX 30 series) | `generic` | 32 | Not yet |
+| NVIDIA Ada (`sm_89`, RTX 40 series) | `generic` | 32 | Not yet |
+| NVIDIA Blackwell (`sm_120`, RTX 50 series) | `generic` | 32 | Not yet |
 
-`dxc` compiles each pass per architecture tier. The host selects the
-variant at init from PCI ID and feature probing.
+`dxc` compiles each pass per tier (`cs_6_6` DXIL, `vulkan1.2` or
+`vulkan1.3` SPIR-V). The host picks the variant from PCI ID and
+runtime feature probing (`shaderInt64`, `shaderBufferInt64Atomics`,
+`shaderStorageImageWriteWithoutFormat`). All NVIDIA 10-50 series GPUs
+use the `generic` tier with zero CUDA dependency.
+
+Reports from untested GPUs are welcome. Open an issue with your
+`gpu_bench_tests` output or [Quake II RTX](tools/README.md) PresentMon
+results.
 
 ## Build
 
