@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "generated": "2026-12-21",
+  "default": "gfx12",
+  "variants": {
+    "gfx12": {"arch": "Rdna4_Gfx12", "wave_size": 64, "dxil": "cs_6_6", "spirv": "vulkan1.3",
+              "required": ["shaderInt64", "shaderBufferInt64Atomics", "Int64ShaderOps"],
+              "blobs": ["pass0_depth_scatter", "pass1_gather_inpaint_composite", "pass2_passthrough_composite", "pass3_fast_single_gather"],
+              "hardware": "measured (RX 9070 XT)"},
+    "gfx11": {"arch": "Rdna3_Gfx11", "wave_size": 32, "dxil": "cs_6_6", "spirv": "vulkan1.3",
+              "required": ["shaderInt64", "shaderBufferInt64Atomics", "Int64ShaderOps"],
+              "blobs": ["pass0_depth_scatter", "pass1_gather_inpaint_composite", "pass2_passthrough_composite", "pass3_fast_single_gather"],
+              "hardware": "untested on hardware"},
+    "gfx10": {"arch": "Rdna2_Gfx10", "wave_size": 32, "dxil": "cs_6_6", "spirv": "vulkan1.2",
+              "required": ["shaderInt64", "shaderBufferInt64Atomics", "Int64ShaderOps"],
+              "blobs": ["pass0_depth_scatter", "pass1_gather_inpaint_composite", "pass2_passthrough_composite", "pass3_fast_single_gather"],
+              "hardware": "untested on hardware"},
+    "gfx9": {"arch": "Rdna1_Gfx9", "wave_size": 32, "dxil": "cs_6_6", "spirv": "vulkan1.2",
+             "required": ["shaderInt64", "shaderBufferInt64Atomics", "Int64ShaderOps"],
+             "blobs": ["pass0_depth_scatter", "pass1_gather_inpaint_composite", "pass2_passthrough_composite", "pass3_fast_single_gather"],
+             "hardware": "untested on hardware", "strategy": "unsupported unless probed (64-bit atomics unproven)"}
+  }
+}

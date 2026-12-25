@@ -1,0 +1,43 @@
+#include "warppulse_arch.h"
+#include <algorithm>
+namespace warppulse::wrapper {
+namespace {
+bool inSet(uint16_t id, std::initializer_list<uint16_t> s) {
+ return std::any_of(s.begin(), s.end(), [id](uint16_t v) { return v == id; });
+}
+}
+WarpPulseGpuArch classifyArch(uint16_t vendorId, uint16_t deviceId) noexcept {
+ if (vendorId != 0x1002u) return WarpPulseGpuArch::NonAmd;
+ if (deviceId >= 0x7550u && deviceId <= 0x759Fu) return WarpPulseGpuArch::Rdna4_Gfx12;
+ if (deviceId >= 0x7440u && deviceId <= 0x74FFu) return WarpPulseGpuArch::Rdna3_Gfx11;
+ if (deviceId == 0x73f0u) return WarpPulseGpuArch::Rdna3_Gfx11;
+ if (inSet(deviceId, {0x73a1,0x73a2,0x73a3,0x73a5,0x73ab,0x73ae,0x73af,0x73bf,0x73c3,0x73ce,0x73df,0x73e0,0x73e1,0x73e3,0x73ef,0x73ff,0x7421,0x7422,0x7423,0x7424,0x743f}))
+ return WarpPulseGpuArch::Rdna2_Gfx10;
+ if (deviceId >= 0x7300u && deviceId <= 0x736Fu) return WarpPulseGpuArch::Rdna1_Gfx9;
+ return WarpPulseGpuArch::Unknown;
+}
+WarpPulseGpuArch classifyArch(const WarpPulseGpuDesc& d) noexcept { return classifyArch(d.vendorId, d.deviceId); }
+uint32_t waveSizeFor(WarpPulseGpuArch a) noexcept {
+ switch (a) {
+ case WarpPulseGpuArch::Rdna4_Gfx12: return 64u;
+ case WarpPulseGpuArch::Rdna1_Gfx9:
+ case WarpPulseGpuArch::Rdna2_Gfx10:
+ case WarpPulseGpuArch::Rdna3_Gfx11: return 32u;
+ default: return 0u;
+ }
+}
+bool hasNative64BitAtomics(const WarpPulseGpuDesc& d) noexcept {
+ if (d.features.int64ShaderOps) return true;
+ return d.features.shaderInt64 && d.features.shaderBufferInt64Atomics;
+}
+const char* shaderVariantFor(WarpPulseGpuArch a) noexcept {
+ switch (a) {
+ case WarpPulseGpuArch::Rdna4_Gfx12: return "gfx12";
+ case WarpPulseGpuArch::Rdna3_Gfx11: return "gfx11";
+ case WarpPulseGpuArch::Rdna2_Gfx10: return "gfx10";
+ case WarpPulseGpuArch::Rdna1_Gfx9: return "gfx9";
+ default: return "generic";
+ }
+}
+std::string archToString(WarpPulseGpuArch a) { return archName(a); }
+}

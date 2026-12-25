@@ -1,0 +1,46 @@
+name: Build and test
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Ninja and Vulkan SDK
+        shell: pwsh
+        run: |
+          winget install --id Ninja-build.Ninja -e --accept-package-agreements --accept-source-agreements
+          winget install --id KhronosGroup.VulkanSDK -e --accept-package-agreements --accept-source-agreements
+          $sdk = [Environment]::GetEnvironmentVariable("VULKAN_SDK", "Machine")
+          if (-not $sdk) { $sdk = [Environment]::GetEnvironmentVariable("VULKAN_SDK", "User") }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Configure
+        run: cmake -S build -B build/out -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build/out
+
+      - name: Stage dist bundle
+        run: cmake --build build/out --target warppulse_dist
+
+      - name: Build C99 minimal sample
+        run: |
+          cmake -S samples/sdk_minimal -B samples/sdk_minimal/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build samples/sdk_minimal/build
+
+      - name: Run CPU and CLI tests
+        run: >
+          ctest --test-dir build/out --output-on-failure
+          -R "^(arch_tests|matrix_math_tests|host_contract_tests|warppulse_warp_tests|warppulse_predict_tests|warp_kernel_tests|wrapper_adapter_tests|gpu_bench_tests_help|warppulse_swapchain_demo_help)$"

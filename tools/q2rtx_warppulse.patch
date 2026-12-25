@@ -1,0 +1,141 @@
+diff --git a/src/refresh/vkpt/main.c b/src/refresh/vkpt/main.c
+index 8493ca6..5389482 100644
+--- a/src/refresh/vkpt/main.c
++++ b/src/refresh/vkpt/main.c
+@@ -428,6 +428,9 @@ const char *vk_requested_instance_extensions[] = {
+ 
+ const char *vk_requested_device_extensions_common[] = {
+ 	VK_KHR_SWAPCHAIN_EXTENSION_NAME,
++#ifdef WARPPULSE_FULL_WARP_ONLY
++	VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME,
++#endif
+ #ifdef VKPT_DEVICE_GROUPS
+ 	VK_KHR_DEVICE_GROUP_EXTENSION_NAME,
+ 	VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
+@@ -622,6 +625,13 @@ static bool pick_surface_format_sdr(picked_surface_format_t* picked_fmt, const V
+ 	return false;
+ }
+ 
++#ifdef WARPPULSE_FULL_WARP_ONLY
++#define WARPPULSE_SDK_DYNAMIC
++#include "warppulse_sdk.h"
++static VkImageView wp_storage_views[16];
++static uint32_t wp_storage_view_count = 0;
++#endif
++
+ VkResult
+ create_swapchain(void)
+ {
+@@ -727,6 +737,27 @@ create_swapchain(void)
+ 		.oldSwapchain          = VK_NULL_HANDLE, /* need to provide previous swapchain in case of window resize */
+ 	};
+ 
++#ifdef WARPPULSE_FULL_WARP_ONLY
++	VkFormat wp_unorm_fmt = qvk.surf_format.format;
++	if (wp_unorm_fmt == VK_FORMAT_R8G8B8A8_SRGB) wp_unorm_fmt = VK_FORMAT_R8G8B8A8_UNORM;
++	else if (wp_unorm_fmt == VK_FORMAT_B8G8R8A8_SRGB) wp_unorm_fmt = VK_FORMAT_B8G8R8A8_UNORM;
++	const int wp_is_srgb = (wp_unorm_fmt != qvk.surf_format.format);
++	const int wp_can_storage = (surf_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
++	VkFormat wp_fmt_list[2] = { qvk.surf_format.format, wp_unorm_fmt };
++	VkImageFormatListCreateInfo wp_fmt_list_info = {
++		.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++		.viewFormatCount = 2,
++		.pViewFormats = wp_fmt_list,
++	};
++	if (wp_can_storage) {
++		swpch_create_info.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
++		if (wp_is_srgb) {
++			swpch_create_info.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
++			swpch_create_info.pNext = &wp_fmt_list_info;
++		}
++	}
++#endif
++
+ 	if(vkCreateSwapchainKHR(qvk.device, &swpch_create_info, NULL, &qvk.swap_chain) != VK_SUCCESS) {
+ 		Com_EPrintf("error creating swapchain\n");
+ 		return 1;
+@@ -773,6 +804,16 @@ create_swapchain(void)
+ 			qvk.num_swap_chain_images = 0;
+ 			return 1;
+ 		}
++#ifdef WARPPULSE_FULL_WARP_ONLY
++		if (wp_can_storage && i < 16) {
++			VkImageViewCreateInfo sv_info = img_create_info;
++			sv_info.format = wp_unorm_fmt;
++			if (vkCreateImageView(qvk.device, &sv_info, NULL, &wp_storage_views[i]) != VK_SUCCESS) {
++				wp_storage_views[i] = VK_NULL_HANDLE;
++			}
++			wp_storage_view_count = (uint32_t)(i + 1);
++		}
++#endif
+ 	}
+ 
+ 	VkCommandBuffer cmd_buf = vkpt_begin_command_buffer(&qvk.cmd_buffers_graphics);
+@@ -1598,6 +1639,15 @@ destroy_swapchain(void)
+ 		vkDestroyImageView  (qvk.device, qvk.swap_chain_image_views[i], NULL);
+ 		qvk.swap_chain_image_views[i] = VK_NULL_HANDLE;
+ 	}
++#ifdef WARPPULSE_FULL_WARP_ONLY
++	for (uint32_t i = 0; i < wp_storage_view_count; i++) {
++		if (wp_storage_views[i] != VK_NULL_HANDLE) {
++			vkDestroyImageView(qvk.device, wp_storage_views[i], NULL);
++			wp_storage_views[i] = VK_NULL_HANDLE;
++		}
++	}
++	wp_storage_view_count = 0;
++#endif
+ 	free(qvk.swap_chain_image_views);
+ 	qvk.swap_chain_image_views = NULL;
+ 
+@@ -3625,6 +3675,51 @@ R_EndFrame_RTX(void)
+ 
+ 	vkpt_draw_submit_stretch_pics(cmd_buf);
+ 
++#ifdef WARPPULSE_FULL_WARP_ONLY
++	{
++		static WarpPulseSdkApi wp_api = {0};
++		static WarpPulseHandle wp_ctx = NULL;
++		static VkDevice wp_dev = VK_NULL_HANDLE;
++		static int wp_failed = 0;
++		if (!wp_failed && qvk.extent_unscaled.width > 0 && qvk.extent_unscaled.height > 0) {
++			if (qvk.device != wp_dev) {
++				if (wp_ctx && wp_api.DestroyVk) wp_api.DestroyVk(wp_ctx);
++				wp_ctx = NULL;
++				wp_dev = qvk.device;
++			}
++			if (!wp_ctx) {
++				if (!wp_api.module && !WarpPulse_LoadSdk(NULL, &wp_api)) {
++					wp_failed = 1;
++				} else {
++					WarpPulseVkCreateInfo ci = {0};
++					ci.structSize = sizeof(ci);
++					ci.physicalDevice = qvk.physical_device;
++					ci.device = qvk.device;
++					ci.queue = qvk.queue_graphics;
++					ci.queueFamilyIndex = (uint32_t)qvk.queue_idx_graphics;
++					wp_ctx = wp_api.CreateVk(&ci);
++					if (!wp_ctx) wp_failed = 1;
++				}
++			}
++			if (wp_ctx) {
++				const uint32_t sc_idx = qvk.current_swap_chain_image_index;
++				WarpPulseVkFrameInfo fi = {0};
++				fi.structSize = sizeof(fi);
++				fi.swapchainImage = qvk.swap_chain_images[sc_idx];
++				fi.swapchainView = (sc_idx < wp_storage_view_count) ? wp_storage_views[sc_idx] : VK_NULL_HANDLE;
++				fi.swapchainFormat = (uint32_t)qvk.surf_format.format;
++				fi.swapchainLayout = 0;
++				fi.width = qvk.extent_unscaled.width;
++				fi.height = qvk.extent_unscaled.height;
++				fi.quality = WARPPULSE_QUALITY_FAST;
++				fi.inpaintRadius = 3.0f;
++				fi.frameId = (uint32_t)qvk.frame_counter;
++				wp_api.RecordVk(wp_ctx, cmd_buf, &fi);
++			}
++		}
++	}
++#endif
++
+ 	VkSemaphore wait_semaphores[] = { qvk.semaphores[qvk.current_frame_index][0].image_available };
+ 	VkPipelineStageFlags wait_stages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+ 	uint32_t wait_device_indices[] = { 0 };
