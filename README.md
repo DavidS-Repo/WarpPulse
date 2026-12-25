@@ -110,4 +110,4 @@ tools/              Windows 11 tool installer and Q2RTX A/B bench setup
 
 ## License
 
-MIT + NO CLAUDE (MITNC-1.0) — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
