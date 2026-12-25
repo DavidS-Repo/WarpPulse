@@ -1,5 +1,7 @@
 # WarpPulse
 
+[![Build and test](https://github.com/DavidS-Repo/WarpPulse/actions/workflows/build.yml/badge.svg)](https://github.com/DavidS-Repo/WarpPulse/actions/workflows/build.yml)
+
 Late warp for AMD, NVIDIA, and Intel GPUs. D3D12, D3D11-on-12, and Vulkan 1.3.
 Written from scratch in C++20 and HLSL.
 
@@ -17,6 +19,39 @@ Quake II RTX, `0.8%` in vkQuake) and Pass 0+1 takes `0.205 ms`.
 Because it runs after rendering finishes, it stacks with render-queue
 reducers such as AMD Anti-Lag 2, NVIDIA Reflex, and Intel XeLL.
 
+## Quick start
+
+Download the latest Windows x64 zip from
+[Releases](https://github.com/DavidS-Repo/WarpPulse/releases), place
+`warppulse.dll` and `shaders/` next to your executable, and include
+[warppulse_sdk.h](warppulse/include/warppulse_sdk.h):
+
+```c
+#define WARPPULSE_SDK_DYNAMIC
+#include "warppulse_sdk.h"
+
+WarpPulseSdkApi wp;
+WarpPulse_LoadSdk(NULL, &wp);
+
+WarpPulseHandle ctx = wp.CreateVk(&ci);          /* or CreateD3D12 */
+wp.SubmitVkAsync(ctx, &fi, slot, &renderedSem);  /* or RecordVk / RecordD3D12 */
+wp.DestroyVk(ctx);
+```
+
+What your engine provides per frame:
+
+- Swapchain color image (and view or state)
+- Camera delta since render time (`deltaYawDeg`, `deltaPitchDeg`,
+  `deltaRollDeg`, or a 4x4 `camRelMatrix` with
+  `WARPPULSE_FLAG_USE_MATRIX4X4`)
+- Depth buffer (optional on Pass 3, used on Pass 0+1 scatter)
+- Optional UI overlay, motion vectors, and no-warp mask
+
+See the [integration guide](docs/INTEGRATION.md) for D3D12 and Vulkan
+setup details. The low-level feature API (`WarpPulse_InitExternal*`,
+`WarpPulse_CreateFeature`, `WarpPulse_EvaluateFeatureNative`) is also
+exported from `warppulse.dll`.
+
 ## Passes
 
 Four HLSL compute passes in `warppulse_core/kernels/shaders/`:
@@ -27,10 +62,6 @@ Four HLSL compute passes in `warppulse_core/kernels/shaders/`:
 | 1 | `pass1_gather_inpaint_composite` | Gather the warped image, fill holes, composite UI. Includes a wave-level fast path for tiles with no holes. |
 | 2 | `pass2_passthrough_composite` | Passthrough plus UI when no warp is needed. |
 | 3 | `pass3_fast_single_gather` | Single gather for small deltas. Writes directly to the swapchain image when `shaderStorageImageWriteWithoutFormat` is enabled. |
-
-`dxc` compiles each pass per GPU architecture (gfx9/10/11/12):
-`cs_6_6` DXIL, SPIR-V vulkan1.2 or vulkan1.3. The host picks the
-variant by PCI ID and feature probing.
 
 ## Supported architectures
 
@@ -75,20 +106,6 @@ ninja -C build\out warppulse_dist
 Output: four DLLs in `build\out\dist\` — `warppulse.dll`,
 `warppulse_warp_plugin.dll`, `warppulse_predict_plugin.dll`, and
 `warppulse_amd.dll` (C-ABI probe).
-
-## Use
-
-See the [integration guide](docs/INTEGRATION.md). The quickest path is
-the single-header C99/C++ SDK in
-[warppulse_sdk.h](warppulse/include/warppulse_sdk.h) (3 calls):
-
-1. `WarpPulse_CreateVk` or `WarpPulse_CreateD3D12`
-2. `WarpPulse_SubmitVkAsync`, `WarpPulse_RecordVk`, or `WarpPulse_RecordD3D12`
-3. `WarpPulse_DestroyVk` or `WarpPulse_DestroyD3D12`
-
-The low-level feature API (`WarpPulse_InitExternal*`,
-`WarpPulse_CreateFeature`, `WarpPulse_EvaluateFeatureNative`) is also
-exported from `warppulse.dll`.
 
 ## Docs and samples
 
