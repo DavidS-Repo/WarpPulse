@@ -35,7 +35,16 @@ Defaults:
 
 - `shaderDir = NULL` resolves `shaders\` next to `warppulse.dll`.
 - Non-NULL `swapchainView` (created with `VK_IMAGE_USAGE_STORAGE_BIT`)
-  enables zero-blit direct writes to the swapchain image.
+  enables zero-blit direct writes to the swapchain image. For sRGB
+  swapchains (`VK_FORMAT_R8G8B8A8_SRGB` or `VK_FORMAT_B8G8R8A8_SRGB`),
+  enable `VK_KHR_swapchain_mutable_format`, set
+  `VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR`, pass a
+  `VkImageFormatListCreateInfo` listing both the sRGB and `_UNORM`
+  formats, and create the storage `VkImageView` with the `_UNORM`
+  format.
+- When `swapchainView == NULL`, the SDK allocates a fallback
+  `VK_FORMAT_R16G16B16A16_SFLOAT` intermediate image (`8 B/px`) and
+  blits to the swapchain.
 - `depthView = NULL` (or `depthResource = NULL`) sets an internal
   constant-depth flag (`0.5f`) to skip per-pixel depth texture fetches
   while keeping a 1x1 descriptor bound for validation.
@@ -133,3 +142,4 @@ and dispatch. Driver behaviour on RDNA 1/2/3 is untested on hardware.
 
 - `samples/dist_consumer` — consumer of `dist\` only.
 - `samples/present_loop` — windowed flip-model present loop.
+- `tools/vk_layer` — explicit Vulkan layer (`VK_LAYER_WARPPULSE_late_warp`) for testing closed-source Vulkan apps without engine integration.
