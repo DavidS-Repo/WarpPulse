@@ -48,7 +48,8 @@ public:
  WarpPass pass,
  warp_ref::Grid2D grid,
  const WarpPulseGpuConstants& constants,
- const D3D12NativeResourceBindings& resources);
+ const D3D12NativeResourceBindings& resources,
+ bool emitOutputBarrier = true);
  void RecordScatterBarrier(ID3D12GraphicsCommandList* cmdList);
  bool WaitForGpu();
  void Dispatch(WarpPass pass,

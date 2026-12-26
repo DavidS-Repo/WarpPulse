@@ -1,7 +1,9 @@
 #include "warppulse_sdk.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <immintrin.h>
 #include <memory>
 #include <string>
 
@@ -50,6 +52,14 @@ std::string ResolveShaderDir(const char* shaderDir) {
 }
 
 void BuildRotationMatrix(float yawDeg, float pitchDeg, float rollDeg, float out[16]) {
+    if (yawDeg == 0.0f && pitchDeg == 0.0f && rollDeg == 0.0f) {
+        std::memset(out, 0, sizeof(float) * 16u);
+        out[0]  = 1.0f;
+        out[5]  = 1.0f;
+        out[10] = 1.0f;
+        out[15] = 1.0f;
+        return;
+    }
     constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
     const float cy = std::cos(yawDeg * kDegToRad);
     const float sy = std::sin(yawDeg * kDegToRad);
@@ -108,7 +118,7 @@ warppulse::wrapper::WarpPulseGpuConstants BuildWarpConstants(
     c.boolFlags[3] = (flags & WARPPULSE_FLAG_PREMULTIPLIED_UI) ? 1u : 0u;
     c.extentPad[0] = w;
     c.extentPad[1] = h;
-    c.extentPad[2] = (hasMv ? 1u : 0u) | (hasUi ? 2u : 0u);
+    c.extentPad[2] = (hasMv ? 1u : 0u) | (hasUi ? 2u : 0u) | (hasExternalDepth ? 0u : 8u);
 
     if (flags & WARPPULSE_FLAG_USE_MATRIX4X4) {
         std::memcpy(c.camRelMatrixA, camRelMatrix, sizeof(c.camRelMatrixA));
@@ -501,7 +511,10 @@ uint32_t WarpPulse_RecordVk(
     binds.scatterW = frame->width;
     binds.scatterH = frame->height;
 
-    const warppulse::warp_ref::Grid2D grid{(frame->width + 15u) / 16u, (frame->height + 15u) / 16u};
+    const warppulse::warp_ref::Grid2D scatterGrid =
+        warppulse::warp_ref::ComputeScatterGrid(frame->width, frame->height);
+    const warppulse::warp_ref::Grid2D outGrid =
+        warppulse::warp_ref::ComputeOutputGrid(frame->width, frame->height);
 
     VkImageMemoryBarrier b[2]{};
     b[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -515,15 +528,17 @@ uint32_t WarpPulse_RecordVk(
     b[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     b[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b[1].srcAccessMask = 0;
     b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    b[1].oldLayout = ctx->hudLayout;
+    b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b[1].image = ctx->hudImg;
     b[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
 
     VkImageCopy copy{};
@@ -537,19 +552,19 @@ uint32_t WarpPulse_RecordVk(
         if (frame->quality == WARPPULSE_QUALITY_SCATTER) {
             if (!ctx->backend->EnsureScatterBuffer(frame->width, frame->height)) return false;
             if (!ctx->backend->RecordDispatch(
-                    cmd, warppulse::wrapper::WarpPass::Pass0_DepthScatter, grid, consts, binds)) {
+                    cmd, warppulse::wrapper::WarpPass::Pass0_DepthScatter, scatterGrid, consts, binds, false)) {
                 return false;
             }
             ctx->backend->RecordScatterBarrier(cmd);
             return ctx->backend->RecordDispatch(
-                cmd, warppulse::wrapper::WarpPass::Pass1_GatherInpaintComposite, grid, consts, binds);
+                cmd, warppulse::wrapper::WarpPass::Pass1_GatherInpaintComposite, outGrid, consts, binds, false);
         }
         if (frame->quality == WARPPULSE_QUALITY_PASSTHROUGH) {
             return ctx->backend->RecordDispatch(
-                cmd, warppulse::wrapper::WarpPass::Pass2_PassthroughComposite, grid, consts, binds);
+                cmd, warppulse::wrapper::WarpPass::Pass2_PassthroughComposite, outGrid, consts, binds, false);
         }
         return ctx->backend->RecordDispatch(
-            cmd, warppulse::wrapper::WarpPass::Pass3_FastSingleGather, grid, consts, binds);
+            cmd, warppulse::wrapper::WarpPass::Pass3_FastSingleGather, outGrid, consts, binds, false);
     };
 
     if (directStorage) {
@@ -587,7 +602,7 @@ uint32_t WarpPulse_RecordVk(
 
         b[1].srcAccessMask = 0;
         b[1].dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        b[1].oldLayout = ctx->outLayout;
+        b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         b[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b[1].image = ctx->outImg;
 
@@ -645,6 +660,12 @@ uint32_t WarpPulse_SubmitVkAsync(
     const uint32_t slot = frameSlot & 1u;
 
     if (ctx->slotSubmitted[slot]) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+        int spin = 0;
+        while (vkGetFenceStatus(ctx->dev, ctx->fence[slot]) == VK_NOT_READY) {
+            if ((++spin & 15) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+            _mm_pause();
+        }
         vkWaitForFences(ctx->dev, 1, &ctx->fence[slot], VK_TRUE, 5000000000ULL);
     }
     if ((frame->width != ctx->width || frame->height != ctx->height ||
@@ -812,24 +833,27 @@ uint32_t WarpPulse_RecordD3D12(
     binds.scatterW = frame->width;
     binds.scatterH = frame->height;
 
-    const warppulse::warp_ref::Grid2D grid{(frame->width + 15u) / 16u, (frame->height + 15u) / 16u};
+    const warppulse::warp_ref::Grid2D scatterGrid =
+        warppulse::warp_ref::ComputeScatterGrid(frame->width, frame->height);
+    const warppulse::warp_ref::Grid2D outGrid =
+        warppulse::warp_ref::ComputeOutputGrid(frame->width, frame->height);
     bool ok = false;
     if (frame->quality == WARPPULSE_QUALITY_SCATTER) {
         if (ctx->backend->EnsureScatterBuffer(frame->width, frame->height)) {
             ok = ctx->backend->RecordDispatch(
-                cmd, warppulse::wrapper::WarpPass::Pass0_DepthScatter, grid, consts, binds);
+                cmd, warppulse::wrapper::WarpPass::Pass0_DepthScatter, scatterGrid, consts, binds, false);
             if (ok) {
                 ctx->backend->RecordScatterBarrier(cmd);
                 ok = ctx->backend->RecordDispatch(
-                    cmd, warppulse::wrapper::WarpPass::Pass1_GatherInpaintComposite, grid, consts, binds);
+                    cmd, warppulse::wrapper::WarpPass::Pass1_GatherInpaintComposite, outGrid, consts, binds, false);
             }
         }
     } else if (frame->quality == WARPPULSE_QUALITY_PASSTHROUGH) {
         ok = ctx->backend->RecordDispatch(
-            cmd, warppulse::wrapper::WarpPass::Pass2_PassthroughComposite, grid, consts, binds);
+            cmd, warppulse::wrapper::WarpPass::Pass2_PassthroughComposite, outGrid, consts, binds, false);
     } else {
         ok = ctx->backend->RecordDispatch(
-            cmd, warppulse::wrapper::WarpPass::Pass3_FastSingleGather, grid, consts, binds);
+            cmd, warppulse::wrapper::WarpPass::Pass3_FastSingleGather, outGrid, consts, binds, false);
     }
 
     if (directUav) {

@@ -3,8 +3,13 @@
 #ifndef WARPPULSE_WG
 #define WARPPULSE_WG 16
 #endif
-#if !defined(WARPPULSE_ARCH_GFX12) && !defined(WARPPULSE_ARCH_GFX11) && !defined(WARPPULSE_ARCH_GFX10) && !defined(WARPPULSE_ARCH_GFX9)
+#if !defined(WARPPULSE_ARCH_GFX12) && !defined(WARPPULSE_ARCH_GFX11) && !defined(WARPPULSE_ARCH_GFX10) && !defined(WARPPULSE_ARCH_GFX9) && !defined(WARPPULSE_ARCH_GENERIC)
 #define WARPPULSE_ARCH_GFX12
+#endif
+#if !defined(__spirv__) && (defined(WARPPULSE_ARCH_GFX12) || defined(WARPPULSE_ARCH_GFX11) || defined(WARPPULSE_ARCH_GFX10))
+#define WARPPULSE_ATTR_WAVESIZE [WaveSize(32)]
+#else
+#define WARPPULSE_ATTR_WAVESIZE
 #endif
 #if defined(WARPPULSE_ARCH_GFX12)
 #define WARPPULSE_WAVE_SIZE 64u
@@ -54,6 +59,7 @@ Texture2D<uint> gNoWarpMask : register(t5);
 StructuredBuffer<WarpPulseMatrixBufferGpu> gMatrixBuffer : register(t6);
 static const uint gHasMotionVectors = gExtentPad.z & 1u;
 static const uint gHasUi = (gExtentPad.z >> 1) & 1u;
+static const uint gConstHalfDepth = (gExtentPad.z >> 3) & 1u;
 static const uint gScatterGen = gExtentPad.z >> 16;
 static const uint gUseMatrixBuffer = gExtentPad.w;
 float4x4 ActiveCamRelMatrixA() {
@@ -65,9 +71,53 @@ float4x4 ActiveCamRelMatrixB() {
 RWStructuredBuffer<uint64_t> gScatterBuf : register(u0);
 StructuredBuffer<uint64_t> gScatterSrv : register(t7);
 RWTexture2D<float4> gOutputUav : register(u1);
+static const uint gScatterTilesX = (gDepthDim.x + 7u) >> 3;
 uint ScatterIndex(uint2 coord) {
- uint tilesX = (gDepthDim.x + 7u) >> 3;
- return (((coord.y >> 3) * tilesX + (coord.x >> 3)) << 6) | ((coord.y & 7u) << 3) | (coord.x & 7u);
+ return (((coord.y >> 3) * gScatterTilesX + (coord.x >> 3)) << 6) | ((coord.y & 7u) << 3) | (coord.x & 7u);
+}
+uint2 SwizzleGroupId(uint2 gid, bool reverseOrder) {
+ if ((gExtentPad.z & 4u) == 0u) {
+  return gid;
+ }
+ uint gridW = gExtentPad.x;
+ uint gridH = gExtentPad.y;
+ uint linearIdx = gid.y * gridW + gid.x;
+ if (reverseOrder) {
+  linearIdx = (gridW * gridH - 1u) - linearIdx;
+ }
+ const uint kTileW = 8u;
+ uint fullStripElems = kTileW * gridH;
+ uint stripIdx = linearIdx / fullStripElems;
+ uint rem = linearIdx - stripIdx * fullStripElems;
+ uint baseX = stripIdx * kTileW;
+ uint remW = gridW - baseX;
+ if (remW >= kTileW) {
+  return uint2(baseX + (rem & 7u), rem >> 3);
+ }
+ uint sy = rem / remW;
+ return uint2(baseX + (rem - sy * remW), sy);
+}
+uint2 SwizzleThread2D(uint3 tid, uint gi) {
+#if WARPPULSE_WG == 16
+ uint sub = gi >> 6;
+ uint inSub = gi & 63u;
+ return uint2(((sub & 1u) << 3) | (inSub & 7u), ((sub >> 1) << 3) | (inSub >> 3));
+#else
+ return tid.xy;
+#endif
+}
+#if defined(__spirv__)
+#define WARPPULSE_MAIN_ARGS uint3 dtid : SV_DispatchThreadID
+#define WARPPULSE_COORD_FWD dtid.xy
+#define WARPPULSE_COORD_REV dtid.xy
+#else
+#define WARPPULSE_MAIN_ARGS uint3 groupId : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex
+#define WARPPULSE_COORD_FWD (SwizzleGroupId(groupId.xy, false) * WARPPULSE_WG + SwizzleThread2D(tid, gi))
+#define WARPPULSE_COORD_REV (SwizzleGroupId(groupId.xy, true) * WARPPULSE_WG + SwizzleThread2D(tid, gi))
+#endif
+int2 ClampUCoordToSubrect(uint2 coord, int4 subrect) {
+ uint2 maxLocal = uint2(max(subrect.zw - int2(1, 1), int2(0, 0)));
+ return int2(min(coord, maxLocal)) + subrect.xy;
 }
 float4 PixelToNdc(float2 px, float depth, uint2 dim) {
  float2 uv = (px + 0.5f) / float2(dim);
@@ -75,13 +125,31 @@ float4 PixelToNdc(float2 px, float depth, uint2 dim) {
 }
 bool NdcToPixel(float4 clip, uint2 dim, out float2 outPx) {
  if (abs(clip.w) < 1e-8f) {
- outPx = float2(0.0f, 0.0f);
- return false;
+  outPx = float2(0.0f, 0.0f);
+  return false;
  }
- float2 ndc = clip.xy / clip.w;
- float2 uv = float2((ndc.x + 1.0f) * 0.5f, (1.0f - ndc.y) * 0.5f);
- outPx = uv * float2(dim) - 0.5f;
+ float invW = 1.0f / clip.w;
+ float2 ndc = clip.xy * invW;
+ float2 fDim = float2(dim);
+ outPx = ndc * (float2(0.5f, -0.5f) * fDim) + (0.5f * fDim - 0.5f);
  return all(abs(ndc) <= 1.0f);
+}
+bool ProjectClipToPixelAndZ(float4 clip, uint2 dim, out float2 outPx, out float outZ) {
+ if (abs(clip.w) < 1e-8f) {
+  outPx = float2(0.0f, 0.0f);
+  outZ = 0.0f;
+  return false;
+ }
+ float invW = 1.0f / clip.w;
+ float2 ndc = clip.xy * invW;
+ outZ = clip.z * invW;
+ float2 fDim = float2(dim);
+ outPx = ndc * (float2(0.5f, -0.5f) * fDim) + (0.5f * fDim - 0.5f);
+ return all(abs(ndc) <= 1.0f);
+}
+int2 UnpackScatterDelta(uint64_t packed) {
+ uint lo = (uint)packed;
+ return int2(((int)(lo << 16)) >> 16, ((int)lo) >> 16);
 }
 float4 CompositeUi(float4 baseColor, float4 uiColor, bool premultiplied) {
  float alpha = saturate(uiColor.a);

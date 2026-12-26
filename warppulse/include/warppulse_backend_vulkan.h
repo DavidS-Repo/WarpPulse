@@ -50,7 +50,8 @@ public:
  WarpPass pass,
  warp_ref::Grid2D grid,
  const WarpPulseGpuConstants& constants,
- const VulkanNativeResourceBindings& resources);
+ const VulkanNativeResourceBindings& resources,
+ bool emitOutputBarrier = true);
  void RecordScatterBarrier(VkCommandBuffer cmdBuf);
  bool SubmitAndWait(VkCommandBuffer cmdBuf);
  void Dispatch(WarpPass pass,
