@@ -32,8 +32,10 @@ Press `F9` in-game to toggle WarpPulse on or off.
   when supported, sets `VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR`
   with a `VkImageFormatListCreateInfo` listing `{SRGB, UNORM}`, and
   creates `_UNORM` storage views for zero-blit writes.
-- **Mouse capture detection:** Reads Windows raw mouse deltas when
-  the game window is foreground and the cursor is either hidden
+- **Mouse capture detection:** Reads relative mouse deltas through a
+  `WH_MOUSE_LL` low-level hook (so games that own
+  `RegisterRawInputDevices` do not override the layer) when the game
+  window is foreground and the cursor is either hidden
   (`CURSOR_SHOWING == 0`) or clipped inside the desktop
   (`GetClipCursor`).
 - **Telemetry:** Logs `warped`, `maxYaw`, `maxPitch`, `rawEv`,

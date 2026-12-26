@@ -49,7 +49,7 @@ std::atomic<uint64_t> g_rawEvents{0};
 std::atomic<bool> g_rawStarted{false};
 HANDLE g_rawThread = nullptr;
 DWORD g_rawThreadId = 0;
-std::atomic<HWND> g_rawHwnd{nullptr};
+HHOOK g_mouseHook = nullptr;
 
 std::string GetLayerDir() {
     if (!g_layerDir.empty()) return g_layerDir;
@@ -146,62 +146,41 @@ bool EnsureSdkLoadedLocked() {
     return true;
 }
 
-LRESULT CALLBACK RawWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_CLOSE) {
-        DestroyWindow(hwnd);
-        PostQuitMessage(0);
-        return 0;
-    }
-    if (msg == WM_INPUT) {
-        UINT size = 0;
-        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT,
-                            nullptr, &size, sizeof(RAWINPUTHEADER)) == 0 && size > 0 && size <= 128) {
-            BYTE buf[128];
-            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT,
-                                buf, &size, sizeof(RAWINPUTHEADER)) == size) {
-                const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
-                if (raw->header.dwType == RIM_TYPEMOUSE &&
-                    (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
-                    g_rawDx.fetch_add(raw->data.mouse.lLastX, std::memory_order_relaxed);
-                    g_rawDy.fetch_add(raw->data.mouse.lLastY, std::memory_order_relaxed);
+LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
+    if (nCode == HC_ACTION && wp == WM_MOUSEMOVE) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
+        if ((ms->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) == 0) {
+            POINT cur{};
+            if (GetCursorPos(&cur)) {
+                const int64_t dx = static_cast<int64_t>(ms->pt.x) - static_cast<int64_t>(cur.x);
+                const int64_t dy = static_cast<int64_t>(ms->pt.y) - static_cast<int64_t>(cur.y);
+                if ((dx != 0 || dy != 0) && dx >= -250 && dx <= 250 && dy >= -250 && dy <= 250) {
+                    g_rawDx.fetch_add(dx, std::memory_order_relaxed);
+                    g_rawDy.fetch_add(dy, std::memory_order_relaxed);
                     g_rawEvents.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        return 0;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return CallNextHookEx(nullptr, nCode, wp, lp);
 }
 
 DWORD WINAPI RawInputThreadProc(LPVOID) {
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = RawWndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"WarpPulseRawInputSink";
-    RegisterClassW(&wc);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0,
-                                HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
-    if (!hwnd) {
-        LogLine("WARN: Failed to create raw input sink window.");
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, nullptr, 0);
+    if (!g_mouseHook) {
+        LogLine("WARN: SetWindowsHookExW(WH_MOUSE_LL) failed.");
         return 0;
     }
-    g_rawHwnd.store(hwnd);
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;
-    rid.usUsage = 0x02;
-    rid.dwFlags = RIDEV_INPUTSINK;
-    rid.hwndTarget = hwnd;
-    if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
-        LogLine("WARN: RegisterRawInputDevices failed.");
-        return 0;
-    }
-    LogLine("Raw mouse input sink started.");
+    LogLine("Low-level mouse hook started.");
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    g_rawHwnd.store(nullptr);
+    if (g_mouseHook) {
+        UnhookWindowsHookEx(g_mouseHook);
+        g_mouseHook = nullptr;
+    }
     return 0;
 }
 
@@ -214,8 +193,6 @@ void EnsureRawInputThread() {
 
 void StopRawInputThread() {
     if (!g_rawStarted.load()) return;
-    HWND hwnd = g_rawHwnd.load();
-    if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
     if (g_rawThreadId) PostThreadMessageW(g_rawThreadId, WM_QUIT, 0, 0);
     if (g_rawThread) {
         WaitForSingleObject(g_rawThread, 2000);
@@ -223,7 +200,6 @@ void StopRawInputThread() {
         g_rawThread = nullptr;
     }
     g_rawThreadId = 0;
-    g_rawHwnd.store(nullptr);
     g_rawStarted.store(false);
 }
 
