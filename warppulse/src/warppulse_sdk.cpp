@@ -271,10 +271,10 @@ struct VkSdkContext {
             format = fmt;
         }
         if (needFallbackOut && outImg == VK_NULL_HANDLE) {
-            if (!CreateImageAndView(w, h, VK_FORMAT_R32G32B32A32_SFLOAT,
+            if (!CreateImageAndView(w, h, VK_FORMAT_R16G16B16A16_SFLOAT,
                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     outImg, outMem, outView)) {
-                SetSdkError("WarpPulse_RecordVk: failed to create fallback RGBA32F output");
+                SetSdkError("WarpPulse_RecordVk: failed to create fallback RGBA16F output");
                 return false;
             }
             outLayout = VK_IMAGE_LAYOUT_UNDEFINED;

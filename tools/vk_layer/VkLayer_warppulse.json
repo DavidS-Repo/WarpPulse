@@ -1,0 +1,16 @@
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_WARPPULSE_late_warp",
+    "type": "GLOBAL",
+    "library_path": ".\\VkLayer_warppulse.dll",
+    "api_version": "1.3.280",
+    "implementation_version": "1",
+    "description": "WarpPulse late-stage warp Vulkan layer (CS2 -insecure -vulkan testing)",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "WP_NegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "WP_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "WP_GetDeviceProcAddr"
+    }
+  }
+}
