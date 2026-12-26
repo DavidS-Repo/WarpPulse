@@ -36,8 +36,9 @@ Defaults:
 - `shaderDir = NULL` resolves `shaders\` next to `warppulse.dll`.
 - Non-NULL `swapchainView` (created with `VK_IMAGE_USAGE_STORAGE_BIT`)
   enables zero-blit direct writes to the swapchain image.
-- `depthView = NULL` (or `depthResource = NULL`) uses an internal 1x1
-  `0.5f` depth texture.
+- `depthView = NULL` (or `depthResource = NULL`) sets an internal
+  constant-depth flag (`0.5f`) to skip per-pixel depth texture fetches
+  while keeping a 1x1 descriptor bound for validation.
 
 ## Low-level feature API
 
@@ -124,7 +125,7 @@ WarpPulseAmd_Shutdown();
 
 ## Emulation (testing only)
 
-Set `WARPPULSE_EMULATE_GFX=gfx9|gfx10|gfx11|gfx12` before init to
+Set `WARPPULSE_EMULATE_GFX=gfx9|gfx10|gfx11|gfx12|generic` before init to
 force a shader variant on real hardware. This proves variant load
 and dispatch. Driver behaviour on RDNA 1/2/3 is untested on hardware.
 

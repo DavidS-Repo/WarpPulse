@@ -1,4 +1,5 @@
 #include "warppulse_backend_vulkan.h"
+#include "warppulse_thread_pool.h"
 #define NOMINMAX
 #include <vulkan/vulkan.h>
 #ifdef _WIN32
@@ -64,6 +65,14 @@ struct VulkanWarpPulseBackend::Impl {
  uint32_t scatterH = 0;
  uint32_t scatterGen = 0;
  bool scatterNeedsClear = true;
+ VkCommandBuffer lastP0Cmd = VK_NULL_HANDLE;
+ uint32_t lastP0Slot = 0u;
+ VulkanNativeResourceBindings lastP0Res{};
+ WarpPulseGpuConstants lastP0Const{};
+ uint32_t lastP0DispX = 0u;
+ uint32_t lastP0DispY = 0u;
+ bool pass0Pending = false;
+ const void* pendingMaskPtr = nullptr;
  struct DummyImg {
  VkImage img = VK_NULL_HANDLE;
  VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -131,8 +140,27 @@ struct VulkanWarpPulseBackend::Impl {
  if (d.img != VK_NULL_HANDLE) { vkDestroyImage(device, d.img, nullptr); d.img = VK_NULL_HANDLE; }
  if (d.mem != VK_NULL_HANDLE) { vkFreeMemory(device, d.mem, nullptr); d.mem = VK_NULL_HANDLE; }
  }
+ void FlushPendingPass0() {
+  if (!pass0Pending) return;
+  pass0Pending = false;
+  pendingMaskPtr = nullptr;
+  vkEndCommandBuffer(cmdBuf);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmdBuf;
+  const VkResult subRes = vkQueueSubmit(queue, 1, &si, fence);
+  if (subRes != VK_SUCCESS) {
+   deviceLostFlag = true;
+   available = false;
+  } else if (!SpinWaitFence()) {
+   deviceLostFlag = true;
+   available = false;
+  }
+ }
  ~Impl() {
  if (device != VK_NULL_HANDLE) {
+ FlushPendingPass0();
  if (ownsDevice) {
  vkDeviceWaitIdle(device);
  } else if (queue != VK_NULL_HANDLE) {
@@ -194,6 +222,7 @@ struct VulkanWarpPulseBackend::Impl {
  static_cast<VkDeviceSize>(tilesX) * static_cast<VkDeviceSize>(tilesY) * 64u * sizeof(uint64_t);
  if (scatterBuf == VK_NULL_HANDLE ||
  scatterW != targetScatterW || scatterH != targetScatterH) {
+ lastP0Cmd = VK_NULL_HANDLE;
  DestroyScatter();
  if (!CreateBuffer(neededBytes,
  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -717,6 +746,7 @@ struct VulkanWarpPulseBackend::Impl {
 };
 VulkanWarpPulseBackend::VulkanWarpPulseBackend(const std::string& shaderDir)
  : impl_(std::make_unique<Impl>()) {
+ AcquireThreadPool();
  impl_->InitOwned(shaderDir);
 }
 VulkanWarpPulseBackend::VulkanWarpPulseBackend(VkPhysicalDevice externalPhysDev,
@@ -725,9 +755,13 @@ VulkanWarpPulseBackend::VulkanWarpPulseBackend(VkPhysicalDevice externalPhysDev,
  uint32_t externalQueueFamily,
  const std::string& shaderDir)
  : impl_(std::make_unique<Impl>()) {
+ AcquireThreadPool();
  impl_->InitExternal(externalPhysDev, externalDevice, externalQueue, externalQueueFamily, shaderDir);
 }
-VulkanWarpPulseBackend::~VulkanWarpPulseBackend() = default;
+VulkanWarpPulseBackend::~VulkanWarpPulseBackend() {
+ impl_.reset();
+ ReleaseThreadPool();
+}
 bool VulkanWarpPulseBackend::isAvailable() const noexcept {
  return impl_->available;
 }
@@ -787,6 +821,8 @@ bool VulkanWarpPulseBackend::SubmitAndWait(VkCommandBuffer cmdBuf) {
  if (!impl_->available || cmdBuf == VK_NULL_HANDLE) {
  return false;
  }
+ impl_->FlushPendingPass0();
+ impl_->lastP0Cmd = VK_NULL_HANDLE;
  vkResetFences(impl_->device, 1, &impl_->fence);
  VkSubmitInfo si{};
  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -816,110 +852,146 @@ bool VulkanWarpPulseBackend::RecordDispatch(VkCommandBuffer cmdBuf,
  WarpPass pass,
  warp_ref::Grid2D grid,
  const WarpPulseGpuConstants& constants,
- const VulkanNativeResourceBindings& res) {
+ const VulkanNativeResourceBindings& res,
+ bool emitOutputBarrier) {
  if (!impl_->available || cmdBuf == VK_NULL_HANDLE) {
  return false;
  }
- const uint32_t rawSW = (res.scatterW > 0u) ? res.scatterW : constants.outAndDepthDim[2];
- const uint32_t rawSH = (res.scatterH > 0u) ? res.scatterH : constants.outAndDepthDim[3];
- const uint32_t targetSW = (rawSW >= 1u && rawSW <= 16384u) ? rawSW : 1u;
- const uint32_t targetSH = (rawSH >= 1u && rawSH <= 16384u) ? rawSH : 1u;
- if (!impl_->EnsureScatter(targetSW, targetSH)) {
- return false;
+ impl_->FlushPendingPass0();
+ const bool usesScatter = (pass == WarpPass::Pass0_DepthScatter || pass == WarpPass::Pass1_GatherInpaintComposite);
+ if (usesScatter) {
+  const uint32_t rawSW = (res.scatterW > 0u) ? res.scatterW : constants.outAndDepthDim[2];
+  const uint32_t rawSH = (res.scatterH > 0u) ? res.scatterH : constants.outAndDepthDim[3];
+  const uint32_t targetSW = (rawSW >= 1u && rawSW <= 16384u) ? rawSW : 1u;
+  const uint32_t targetSH = (rawSH >= 1u && rawSH <= 16384u) ? rawSH : 1u;
+  if (!impl_->EnsureScatter(targetSW, targetSH)) {
+   return false;
+  }
  }
- const uint32_t slot = impl_->ringCursor;
- impl_->ringCursor = (impl_->ringCursor + 1u) % Impl::kRingSlots;
- const VkDeviceSize cbOffset = static_cast<VkDeviceSize>(slot) * impl_->cbStride;
+ uint32_t dispX = std::max(1u, grid.x);
+ uint32_t dispY = std::max(1u, grid.y);
  if (pass == WarpPass::Pass0_DepthScatter) {
-  impl_->scatterGen++;
-  if (impl_->scatterGen >= 32768u || impl_->scatterGen == 0u) {
-   impl_->scatterGen = 1u;
-   impl_->scatterNeedsClear = true;
-  }
+  const uint32_t wg = warp_ref::workgroupSize();
+  dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
+  dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
  }
- WarpPulseGpuConstants patched = constants;
- patched.extentPad[2] = (patched.extentPad[2] & 1u) | (res.uiView != VK_NULL_HANDLE ? 2u : 0u) | (impl_->scatterGen << 16);
- std::memcpy(impl_->cbMapped + cbOffset, &patched, sizeof(patched));
- if (pass == WarpPass::Pass0_DepthScatter && impl_->scatterNeedsClear) {
-  impl_->scatterNeedsClear = false;
- vkCmdFillBuffer(cmdBuf, impl_->scatterBuf, 0, impl_->scatterBytes, 0u);
- VkBufferMemoryBarrier bb{};
- bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
- bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
- bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
- bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
- bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
- bb.buffer = impl_->scatterBuf;
- bb.offset = 0;
- bb.size = impl_->scatterBytes;
- vkCmdPipelineBarrier(cmdBuf,
- VK_PIPELINE_STAGE_TRANSFER_BIT,
- VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
- 0, 0, nullptr, 1, &bb, 0, nullptr);
- }
- VkDescriptorBufferInfo bufInfo{impl_->cbBuffer, cbOffset, 512};
- VkDescriptorBufferInfo matBufInfo{
- (res.matrixBuffer != VK_NULL_HANDLE) ? res.matrixBuffer : impl_->dummyMatrixBuf,
- 0,
- (res.matrixBuffer != VK_NULL_HANDLE && res.matrixBufBytes > 0u) ? res.matrixBufBytes : 128u};
- VkDescriptorBufferInfo scatterBufInfo{impl_->scatterBuf, 0, impl_->scatterBytes};
- VkDescriptorImageInfo imgInfos[7]{};
- imgInfos[0] = {VK_NULL_HANDLE, res.backbufferView ? res.backbufferView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[1] = {VK_NULL_HANDLE, res.hudlessView ? res.hudlessView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[2] = {VK_NULL_HANDLE, res.uiView ? res.uiView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[3] = {VK_NULL_HANDLE, res.motionVecsView ? res.motionVecsView : impl_->dummyRg32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[4] = {VK_NULL_HANDLE, res.depthView ? res.depthView : impl_->dummyR32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[5] = {VK_NULL_HANDLE, res.noWarpMaskView ? res.noWarpMaskView : impl_->dummyR8ui.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
- imgInfos[6] = {VK_NULL_HANDLE, res.outputView ? res.outputView : impl_->dummyOutputRgba32f.view, VK_IMAGE_LAYOUT_GENERAL};
- VkDescriptorSet set = impl_->descSets[slot];
- VkWriteDescriptorSet writes[10]{};
- writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
- writes[0].dstSet = set;
- writes[0].dstBinding = 0u;
- writes[0].descriptorCount = 1u;
- writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
- writes[0].pBufferInfo = &bufInfo;
- for (uint32_t i = 0; i < 6u; ++i) {
- writes[1u + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
- writes[1u + i].dstSet = set;
- writes[1u + i].dstBinding = 1u + i;
- writes[1u + i].descriptorCount = 1u;
- writes[1u + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
- writes[1u + i].pImageInfo = &imgInfos[i];
- }
- writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
- writes[7].dstSet = set;
- writes[7].dstBinding = 7u;
- writes[7].descriptorCount = 1u;
- writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
- writes[7].pBufferInfo = &matBufInfo;
- writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
- writes[8].dstSet = set;
- writes[8].dstBinding = 8u;
- writes[8].descriptorCount = 1u;
- writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
- writes[8].pBufferInfo = &scatterBufInfo;
- writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
- writes[9].dstSet = set;
- writes[9].dstBinding = 9u;
- writes[9].descriptorCount = 1u;
- writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
- writes[9].pImageInfo = &imgInfos[6];
- vkUpdateDescriptorSets(impl_->device, 10, writes, 0, nullptr);
- vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelines[static_cast<uint32_t>(pass)]);
- vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,
- 0, 1, &set, 0, nullptr);
- {
-  uint32_t dispX = std::max(1u, grid.x);
-  uint32_t dispY = std::max(1u, grid.y);
+ const bool reuseP0Slot =
+  (pass == WarpPass::Pass1_GatherInpaintComposite &&
+   cmdBuf == impl_->lastP0Cmd &&
+   dispX == impl_->lastP0DispX &&
+   dispY == impl_->lastP0DispY &&
+   res.backbufferView == impl_->lastP0Res.backbufferView &&
+   res.hudlessView == impl_->lastP0Res.hudlessView &&
+   res.uiView == impl_->lastP0Res.uiView &&
+   res.motionVecsView == impl_->lastP0Res.motionVecsView &&
+   res.depthView == impl_->lastP0Res.depthView &&
+   res.noWarpMaskView == impl_->lastP0Res.noWarpMaskView &&
+   res.matrixBuffer == impl_->lastP0Res.matrixBuffer &&
+   res.matrixBufBytes == impl_->lastP0Res.matrixBufBytes &&
+   res.outputView == impl_->lastP0Res.outputView &&
+   std::memcmp(&constants, &impl_->lastP0Const, sizeof(constants)) == 0);
+ if (reuseP0Slot) {
+  impl_->lastP0Cmd = VK_NULL_HANDLE;
+  vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelines[static_cast<uint32_t>(pass)]);
+ } else {
+  const uint32_t slot = impl_->ringCursor;
+  impl_->ringCursor = (impl_->ringCursor + 1u) % Impl::kRingSlots;
+  const VkDeviceSize cbOffset = static_cast<VkDeviceSize>(slot) * impl_->cbStride;
   if (pass == WarpPass::Pass0_DepthScatter) {
-   const uint32_t wg = warp_ref::workgroupSize();
-   dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
-   dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
+   impl_->scatterGen++;
+   if (impl_->scatterGen >= 32768u || impl_->scatterGen == 0u) {
+    impl_->scatterGen = 1u;
+    impl_->scatterNeedsClear = true;
+   }
+   impl_->lastP0Cmd = cmdBuf;
+   impl_->lastP0Slot = slot;
+   impl_->lastP0Res = res;
+   impl_->lastP0Const = constants;
+   impl_->lastP0DispX = dispX;
+   impl_->lastP0DispY = dispY;
+  } else {
+   impl_->lastP0Cmd = VK_NULL_HANDLE;
   }
-  vkCmdDispatch(cmdBuf, dispX, dispY, 1u);
+  WarpPulseGpuConstants patched = constants;
+  patched.extentPad[0] = dispX;
+  patched.extentPad[1] = dispY;
+  patched.extentPad[2] = (patched.extentPad[2] & 9u) | (res.uiView != VK_NULL_HANDLE ? 2u : 0u) | (impl_->scatterGen << 16);
+  std::memcpy(impl_->cbMapped + cbOffset, &patched, sizeof(patched));
+  if (pass == WarpPass::Pass0_DepthScatter && impl_->scatterNeedsClear) {
+   impl_->scatterNeedsClear = false;
+   vkCmdFillBuffer(cmdBuf, impl_->scatterBuf, 0, impl_->scatterBytes, 0u);
+   VkBufferMemoryBarrier bb{};
+   bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+   bb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+   bb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+   bb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   bb.buffer = impl_->scatterBuf;
+   bb.offset = 0;
+   bb.size = impl_->scatterBytes;
+   vkCmdPipelineBarrier(cmdBuf,
+   VK_PIPELINE_STAGE_TRANSFER_BIT,
+   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+   0, 0, nullptr, 1, &bb, 0, nullptr);
+  }
+  VkDescriptorBufferInfo bufInfo{impl_->cbBuffer, cbOffset, 512};
+  VkDescriptorBufferInfo matBufInfo{
+  (res.matrixBuffer != VK_NULL_HANDLE) ? res.matrixBuffer : impl_->dummyMatrixBuf,
+  0,
+  (res.matrixBuffer != VK_NULL_HANDLE && res.matrixBufBytes > 0u) ? res.matrixBufBytes : 128u};
+  VkDescriptorBufferInfo scatterBufInfo{
+  (impl_->scatterBuf != VK_NULL_HANDLE) ? impl_->scatterBuf : impl_->dummyMatrixBuf,
+  0,
+  (impl_->scatterBuf != VK_NULL_HANDLE) ? impl_->scatterBytes : 128u};
+  VkDescriptorImageInfo imgInfos[7]{};
+  imgInfos[0] = {VK_NULL_HANDLE, res.backbufferView ? res.backbufferView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[1] = {VK_NULL_HANDLE, res.hudlessView ? res.hudlessView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[2] = {VK_NULL_HANDLE, res.uiView ? res.uiView : impl_->dummyRgba32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[3] = {VK_NULL_HANDLE, res.motionVecsView ? res.motionVecsView : impl_->dummyRg32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[4] = {VK_NULL_HANDLE, res.depthView ? res.depthView : impl_->dummyR32f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[5] = {VK_NULL_HANDLE, res.noWarpMaskView ? res.noWarpMaskView : impl_->dummyR8ui.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  imgInfos[6] = {VK_NULL_HANDLE, res.outputView ? res.outputView : impl_->dummyOutputRgba32f.view, VK_IMAGE_LAYOUT_GENERAL};
+  VkDescriptorSet set = impl_->descSets[slot];
+  VkWriteDescriptorSet writes[10]{};
+  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[0].dstSet = set;
+  writes[0].dstBinding = 0u;
+  writes[0].descriptorCount = 1u;
+  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  writes[0].pBufferInfo = &bufInfo;
+  for (uint32_t i = 0; i < 6u; ++i) {
+   writes[1u + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+   writes[1u + i].dstSet = set;
+   writes[1u + i].dstBinding = 1u + i;
+   writes[1u + i].descriptorCount = 1u;
+   writes[1u + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+   writes[1u + i].pImageInfo = &imgInfos[i];
+  }
+  writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[7].dstSet = set;
+  writes[7].dstBinding = 7u;
+  writes[7].descriptorCount = 1u;
+  writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[7].pBufferInfo = &matBufInfo;
+  writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[8].dstSet = set;
+  writes[8].dstBinding = 8u;
+  writes[8].descriptorCount = 1u;
+  writes[8].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  writes[8].pBufferInfo = &scatterBufInfo;
+  writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  writes[9].dstSet = set;
+  writes[9].dstBinding = 9u;
+  writes[9].descriptorCount = 1u;
+  writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  writes[9].pImageInfo = &imgInfos[6];
+  vkUpdateDescriptorSets(impl_->device, 10, writes, 0, nullptr);
+  vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelines[static_cast<uint32_t>(pass)]);
+  vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout,
+  0, 1, &set, 0, nullptr);
  }
- if (pass != WarpPass::Pass0_DepthScatter && res.outputView != VK_NULL_HANDLE) {
+ vkCmdDispatch(cmdBuf, dispX, dispY, 1u);
+ if (emitOutputBarrier && pass != WarpPass::Pass0_DepthScatter && res.outputView != VK_NULL_HANDLE) {
  VkMemoryBarrier mb{};
  mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -950,8 +1022,17 @@ void VulkanWarpPulseBackend::Dispatch(WarpPass pass,
    impl_->scatterNeedsClear = true;
   }
  }
+ uint32_t dispX = std::max(1u, grid.x);
+ uint32_t dispY = std::max(1u, grid.y);
+ if (pass == WarpPass::Pass0_DepthScatter) {
+  const uint32_t wg = warp_ref::workgroupSize();
+  dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
+  dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
+ }
  WarpPulseGpuConstants patchedDisp = constants;
- patchedDisp.extentPad[2] = (patchedDisp.extentPad[2] & 1u) | (res.ui != nullptr ? 2u : 0u) | (impl_->scatterGen << 16);
+ patchedDisp.extentPad[0] = dispX;
+ patchedDisp.extentPad[1] = dispY;
+ patchedDisp.extentPad[2] = (patchedDisp.extentPad[2] & 9u) | (res.ui != nullptr ? 2u : 0u) | (impl_->scatterGen << 16);
  std::memcpy(impl_->cbMapped + cbOffset, &patchedDisp, sizeof(patchedDisp));
  vkResetFences(impl_->device, 1, &impl_->fence);
  vkResetCommandBuffer(impl_->cmdBuf, 0);
@@ -982,26 +1063,12 @@ void VulkanWarpPulseBackend::Dispatch(WarpPass pass,
  }
  if (ps.stgMapped) {
   const auto* srcBytes = reinterpret_cast<const uint8_t*>(img->raw().data());
-  if (static_cast<size_t>(w) * h >= 65536u && h >= 4u) {
-   const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-   const uint32_t chunk = (h + nt - 1u) / nt;
-   std::vector<std::thread> workers;
-   workers.reserve(nt);
-   for (uint32_t t = 0; t < nt; ++t) {
-    const uint32_t y0 = t * chunk;
-    const uint32_t y1 = std::min(h, y0 + chunk);
-    if (y0 >= y1) break;
-    workers.emplace_back([&, y0, y1]() {
-     const size_t rowBytes = static_cast<size_t>(w) * bpp;
-     std::memcpy(static_cast<uint8_t*>(ps.stgMapped) + static_cast<size_t>(y0) * rowBytes,
-                 srcBytes + static_cast<size_t>(y0) * rowBytes,
-                 static_cast<size_t>(y1 - y0) * rowBytes);
-    });
-   }
-   for (auto& th : workers) th.join();
-  } else {
-   std::memcpy(ps.stgMapped, srcBytes, static_cast<size_t>(byteSize));
-  }
+  const size_t rowBytes = static_cast<size_t>(w) * bpp;
+  ParallelForRows(h, static_cast<size_t>(w) * h, [&](uint32_t y0, uint32_t y1) {
+   std::memcpy(static_cast<uint8_t*>(ps.stgMapped) + static_cast<size_t>(y0) * rowBytes,
+               srcBytes + static_cast<size_t>(y0) * rowBytes,
+               static_cast<size_t>(y1 - y0) * rowBytes);
+  });
  }
  impl_->TransitionImage(ps.img, ps.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
   (ps.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ? VK_ACCESS_SHADER_READ_BIT : 0,
@@ -1119,16 +1186,7 @@ void VulkanWarpPulseBackend::Dispatch(WarpPass pass,
  vkUpdateDescriptorSets(impl_->device, 10, writes, 0, nullptr);
  vkCmdBindPipeline(impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipelines[static_cast<uint32_t>(pass)]);
  vkCmdBindDescriptorSets(impl_->cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipeLayout, 0, 1, &set, 0, nullptr);
- {
-  uint32_t dispX = std::max(1u, grid.x);
-  uint32_t dispY = std::max(1u, grid.y);
-  if (pass == WarpPass::Pass0_DepthScatter) {
-   const uint32_t wg = warp_ref::workgroupSize();
-   dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
-   dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
-  }
-  vkCmdDispatch(impl_->cmdBuf, dispX, dispY, 1u);
- }
+ vkCmdDispatch(impl_->cmdBuf, dispX, dispY, 1u);
  const bool needReadback = (pass != WarpPass::Pass0_DepthScatter && res.output != nullptr);
  if (needReadback) {
   impl_->TransitionImage(impl_->dispOut.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1162,25 +1220,11 @@ void VulkanWarpPulseBackend::Dispatch(WarpPass pass,
  if (!impl_->deviceLostFlag && needReadback && impl_->dispRbMapped != nullptr) {
   const auto* pixels = static_cast<const warp_ref::Float4*>(impl_->dispRbMapped);
   auto* dst = &res.output->at(0, 0);
-  if (static_cast<size_t>(outW) * outH >= 65536u && outH >= 4u) {
-   const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-   const uint32_t chunk = (outH + nt - 1u) / nt;
-   std::vector<std::thread> workers;
-   workers.reserve(nt);
-   for (uint32_t t = 0; t < nt; ++t) {
-    const uint32_t y0 = t * chunk;
-    const uint32_t y1 = std::min(outH, y0 + chunk);
-    if (y0 >= y1) break;
-    workers.emplace_back([&, y0, y1]() {
-     std::memcpy(dst + static_cast<size_t>(y0) * outW,
-                 pixels + static_cast<size_t>(y0) * outW,
-                 static_cast<size_t>(y1 - y0) * outW * sizeof(warp_ref::Float4));
-    });
-   }
-   for (auto& th : workers) th.join();
-  } else {
-   std::memcpy(dst, pixels, static_cast<size_t>(readbackBytes));
-  }
+  ParallelForRows(outH, static_cast<size_t>(outW) * outH, [&](uint32_t y0, uint32_t y1) {
+   std::memcpy(dst + static_cast<size_t>(y0) * outW,
+               pixels + static_cast<size_t>(y0) * outW,
+               static_cast<size_t>(y1 - y0) * outW * sizeof(warp_ref::Float4));
+  });
  }
 }
 }

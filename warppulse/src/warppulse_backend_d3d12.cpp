@@ -1,5 +1,6 @@
 #include "warppulse_backend_d3d12.h"
 #include "warppulse_arch.h"
+#include "warppulse_thread_pool.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -96,6 +97,15 @@ struct D3D12WarpPulseBackend::Impl {
  ComPtr<ID3D12Resource> dummyR32f;
  ComPtr<ID3D12Resource> dummyR8ui;
  ComPtr<ID3D12Resource> dummyMatrixBuf;
+ ComPtr<ID3D12Resource> dummyScatterBuf;
+ ID3D12GraphicsCommandList* lastP0Cmd = nullptr;
+ UINT lastP0Slot = 0;
+ D3D12NativeResourceBindings lastP0Res{};
+ WarpPulseGpuConstants lastP0Const{};
+ uint32_t lastP0DispX = 0;
+ uint32_t lastP0DispY = 0;
+ bool pass0Pending = false;
+ const void* pendingMaskPtr = nullptr;
  struct PooledTex {
   ComPtr<ID3D12Resource> tex;
   ComPtr<ID3D12Resource> stg;
@@ -122,8 +132,21 @@ struct D3D12WarpPulseBackend::Impl {
   dispMatStg.Reset(); dispMatBuf.Reset(); dispMatState = D3D12_RESOURCE_STATE_COMMON;
  }
 
+ void FlushPendingPass0() {
+  if (!pass0Pending) return;
+  pass0Pending = false;
+  pendingMaskPtr = nullptr;
+  if (FAILED(cmdList->Close())) {
+   lastError = "ID3D12GraphicsCommandList::Close failed";
+   return;
+  }
+  ID3D12CommandList* lists[1] = {cmdList.Get()};
+  queue->ExecuteCommandLists(1, lists);
+  WaitForGpu();
+ }
  ~Impl() {
  if (available && !deviceLost && queue && fence && fenceEvent != nullptr) {
+ FlushPendingPass0();
  WaitForGpu();
  }
  if (cbUpload && cbMapped != nullptr) {
@@ -131,6 +154,7 @@ struct D3D12WarpPulseBackend::Impl {
  cbMapped = nullptr;
  }
  ResetDispatchPool();
+ dummyScatterBuf.Reset();
  dummyMatrixBuf.Reset();
  dummyR8ui.Reset();
  dummyR32f.Reset();
@@ -384,6 +408,7 @@ struct D3D12WarpPulseBackend::Impl {
  const UINT scatterElems = tilesX * tilesY * 64u;
  const UINT64 scatterBytes = static_cast<UINT64>(scatterElems) * sizeof(uint64_t);
  if (!scatterBuf || scatterW != targetScatterW || scatterH != targetScatterH) {
+ lastP0Cmd = nullptr;
  scatterBuf.Reset();
  if (!CreateUavBuffer(scatterBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, scatterBuf)) {
  lastError = "Failed to allocate linear uint64 scatter buffer";
@@ -694,6 +719,7 @@ struct D3D12WarpPulseBackend::Impl {
  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, dummyOutputRgba32f);
  CreateBuffer(128u, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, dummyMatrixBuf);
+ CreateUavBuffer(64u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, dummyScatterBuf);
  CreateBuffer(128u, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, dStgMat);
  void* mPtr = nullptr;
  if (SUCCEEDED(dStgMat->Map(0, nullptr, &mPtr))) {
@@ -730,22 +756,24 @@ struct D3D12WarpPulseBackend::Impl {
  D3D12_CPU_DESCRIPTOR_HANDLE gh = gpuHeapCpuStart;
  gh.ptr += static_cast<SIZE_T>(ringSlot * kDescsPerSlot + 8u + uavSlot) * descInc;
  device->CreateUnorderedAccessView(tex, nullptr, &desc, gh);
- D3D12_CPU_DESCRIPTOR_HANDLE ch = cpuHeapStart;
- ch.ptr += static_cast<SIZE_T>(uavSlot) * descInc;
- device->CreateUnorderedAccessView(tex, nullptr, &desc, ch);
  }
 };
 D3D12WarpPulseBackend::D3D12WarpPulseBackend(const std::string& shaderDir, bool preferWarp)
  : impl_(std::make_unique<Impl>()) {
+ AcquireThreadPool();
  impl_->InitOwned(shaderDir, preferWarp);
 }
 D3D12WarpPulseBackend::D3D12WarpPulseBackend(ID3D12Device* externalDevice,
  ID3D12CommandQueue* externalQueue,
  const std::string& shaderDir)
  : impl_(std::make_unique<Impl>()) {
+ AcquireThreadPool();
  impl_->InitExternal(externalDevice, externalQueue, shaderDir);
 }
-D3D12WarpPulseBackend::~D3D12WarpPulseBackend() = default;
+D3D12WarpPulseBackend::~D3D12WarpPulseBackend() {
+ impl_.reset();
+ ReleaseThreadPool();
+}
 bool D3D12WarpPulseBackend::isAvailable() const noexcept {
  return impl_->available;
 }
@@ -778,7 +806,10 @@ bool D3D12WarpPulseBackend::EnsureScatterBuffer(uint32_t width, uint32_t height)
  return impl_->available && impl_->EnsureScatter(width, height);
 }
 bool D3D12WarpPulseBackend::WaitForGpu() {
- return impl_->available && impl_->WaitForGpu();
+ if (!impl_->available) return false;
+ impl_->FlushPendingPass0();
+ impl_->lastP0Cmd = nullptr;
+ return impl_->WaitForGpu();
 }
 void D3D12WarpPulseBackend::RecordScatterBarrier(ID3D12GraphicsCommandList* cmdList) {
  if (!impl_->available || cmdList == nullptr || !impl_->scatterBuf) {
@@ -804,34 +835,75 @@ bool D3D12WarpPulseBackend::RecordDispatch(ID3D12GraphicsCommandList* cmdList,
  WarpPass pass,
  warp_ref::Grid2D grid,
  const WarpPulseGpuConstants& constants,
- const D3D12NativeResourceBindings& res) {
+ const D3D12NativeResourceBindings& res,
+ bool emitOutputBarrier) {
  if (!impl_->available || cmdList == nullptr) {
  return false;
  }
- const uint32_t rawSW = (res.scatterW > 0u) ? res.scatterW : constants.outAndDepthDim[2];
- const uint32_t rawSH = (res.scatterH > 0u) ? res.scatterH : constants.outAndDepthDim[3];
- const uint32_t targetSW = (rawSW >= 1u && rawSW <= 16384u) ? rawSW : 1u;
- const uint32_t targetSH = (rawSH >= 1u && rawSH <= 16384u) ? rawSH : 1u;
- if (!impl_->EnsureScatter(targetSW, targetSH)) {
- return false;
- }
- const UINT slot = impl_->ringCursor;
- impl_->ringCursor = (impl_->ringCursor + 1u) % Impl::kRingSlots;
- if (pass == WarpPass::Pass0_DepthScatter) {
-  impl_->scatterGen++;
-  if (impl_->scatterGen >= 32768u || impl_->scatterGen == 0u) {
-   impl_->scatterGen = 1u;
-   impl_->scatterNeedsClear = true;
+ impl_->FlushPendingPass0();
+ const bool usesScatter = (pass == WarpPass::Pass0_DepthScatter || pass == WarpPass::Pass1_GatherInpaintComposite);
+ if (usesScatter) {
+  const uint32_t rawSW = (res.scatterW > 0u) ? res.scatterW : constants.outAndDepthDim[2];
+  const uint32_t rawSH = (res.scatterH > 0u) ? res.scatterH : constants.outAndDepthDim[3];
+  const uint32_t targetSW = (rawSW >= 1u && rawSW <= 16384u) ? rawSW : 1u;
+  const uint32_t targetSH = (rawSH >= 1u && rawSH <= 16384u) ? rawSH : 1u;
+  if (!impl_->EnsureScatter(targetSW, targetSH)) {
+   return false;
   }
  }
- WarpPulseGpuConstants patched = constants;
- const uint32_t hasMv = (patched.extentPad[2] & 1u);
- const uint32_t hasUi = (res.ui != nullptr) ? 2u : 0u;
- patched.extentPad[2] = hasMv | hasUi | (impl_->scatterGen << 16);
- std::memcpy(impl_->cbMapped + static_cast<size_t>(slot) * Impl::kCbStride,
- &patched, sizeof(patched));
- const UINT scatterElems = impl_->scatterElemsCount;
- {
+ uint32_t dispX = std::max(1u, grid.x);
+ uint32_t dispY = std::max(1u, grid.y);
+ if (pass == WarpPass::Pass0_DepthScatter) {
+  const uint32_t wg = warp_ref::workgroupSize();
+  dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
+  dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
+ }
+ const bool reuseP0Slot =
+  (pass == WarpPass::Pass1_GatherInpaintComposite &&
+   cmdList == impl_->lastP0Cmd &&
+   dispX == impl_->lastP0DispX &&
+   dispY == impl_->lastP0DispY &&
+   res.backbuffer == impl_->lastP0Res.backbuffer &&
+   res.hudless == impl_->lastP0Res.hudless &&
+   res.ui == impl_->lastP0Res.ui &&
+   res.motionVecs == impl_->lastP0Res.motionVecs &&
+   res.depth == impl_->lastP0Res.depth &&
+   res.noWarpMask == impl_->lastP0Res.noWarpMask &&
+   res.matrixBuf == impl_->lastP0Res.matrixBuf &&
+   res.output == impl_->lastP0Res.output &&
+   std::memcmp(&constants, &impl_->lastP0Const, sizeof(constants)) == 0);
+ UINT slot = 0u;
+ if (reuseP0Slot) {
+  slot = impl_->lastP0Slot;
+  impl_->lastP0Cmd = nullptr;
+ } else {
+  slot = impl_->ringCursor;
+  impl_->ringCursor = (impl_->ringCursor + 1u) % Impl::kRingSlots;
+  if (pass == WarpPass::Pass0_DepthScatter) {
+   impl_->scatterGen++;
+   if (impl_->scatterGen >= 32768u || impl_->scatterGen == 0u) {
+    impl_->scatterGen = 1u;
+    impl_->scatterNeedsClear = true;
+   }
+   impl_->lastP0Cmd = cmdList;
+   impl_->lastP0Slot = slot;
+   impl_->lastP0Res = res;
+   impl_->lastP0Const = constants;
+   impl_->lastP0DispX = dispX;
+   impl_->lastP0DispY = dispY;
+  } else {
+   impl_->lastP0Cmd = nullptr;
+  }
+  WarpPulseGpuConstants patched = constants;
+  const uint32_t hasMv = (patched.extentPad[2] & 9u);
+  const uint32_t hasUi = (res.ui != nullptr) ? 2u : 0u;
+  patched.extentPad[0] = dispX;
+  patched.extentPad[1] = dispY;
+  patched.extentPad[2] = hasMv | hasUi | 4u | (impl_->scatterGen << 16);
+  std::memcpy(impl_->cbMapped + static_cast<size_t>(slot) * Impl::kCbStride,
+  &patched, sizeof(patched));
+  ID3D12Resource* scRes = impl_->scatterBuf ? impl_->scatterBuf.Get() : impl_->dummyScatterBuf.Get();
+  const UINT scatterElems = impl_->scatterBuf ? impl_->scatterElemsCount : 8u;
   ID3D12Resource* key[7] = {
    res.backbuffer ? res.backbuffer : impl_->dummyRgba32f.Get(),
    res.hudless ? res.hudless : impl_->dummyRgba32f.Get(),
@@ -852,8 +924,8 @@ bool D3D12WarpPulseBackend::RecordDispatch(ID3D12GraphicsCommandList* cmdList,
   impl_->CreateSrv2D(key[4], DXGI_FORMAT_R32_FLOAT, 4u, slot);
   impl_->CreateSrv2D(key[5], DXGI_FORMAT_R8_UINT, 5u, slot);
   impl_->CreateStructuredSrv(key[6], 1u, sizeof(WarpPulseMatrixBufferGpu), 6u, slot);
-  impl_->CreateStructuredSrv(impl_->scatterBuf.Get(), scatterElems, sizeof(uint64_t), 7u, slot);
-  impl_->CreateStructuredUav(impl_->scatterBuf.Get(), scatterElems, sizeof(uint64_t), 0u, slot);
+  impl_->CreateStructuredSrv(scRes, scatterElems, sizeof(uint64_t), 7u, slot);
+  impl_->CreateStructuredUav(scRes, scatterElems, sizeof(uint64_t), 0u, slot);
   impl_->CreateUav2D(outRes, outFmt, 1u, slot);
  }
  ID3D12DescriptorHeap* heaps[1] = {impl_->gpuHeap.Get()};
@@ -893,17 +965,8 @@ bool D3D12WarpPulseBackend::RecordDispatch(ID3D12GraphicsCommandList* cmdList,
  D3D12_GPU_DESCRIPTOR_HANDLE uavBase = srvBase;
  uavBase.ptr += static_cast<SIZE_T>(8u) * impl_->descInc;
  cmdList->SetComputeRootDescriptorTable(2, uavBase);
- uint32_t dispX = std::max(1u, grid.x);
- uint32_t dispY = std::max(1u, grid.y);
- if (pass == WarpPass::Pass0_DepthScatter) {
-  const uint32_t wg = warp_ref::workgroupSize();
-  const uint32_t exactX = std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg);
-  const uint32_t exactY = std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg);
-  dispX = std::min(dispX, exactX);
-  dispY = std::min(dispY, exactY);
- }
  cmdList->Dispatch(dispX, dispY, 1u);
- if (pass != WarpPass::Pass0_DepthScatter && res.output != nullptr) {
+ if (emitOutputBarrier && pass != WarpPass::Pass0_DepthScatter && res.output != nullptr) {
  D3D12_RESOURCE_BARRIER outUavBarrier{};
  outUavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
  outUavBarrier.UAV.pResource = res.output;
@@ -929,10 +992,19 @@ void D3D12WarpPulseBackend::Dispatch(WarpPass pass,
    impl_->scatterNeedsClear = true;
   }
  }
+ uint32_t dispX = std::max(1u, grid.x);
+ uint32_t dispY = std::max(1u, grid.y);
+ if (pass == WarpPass::Pass0_DepthScatter) {
+  const uint32_t wg = warp_ref::workgroupSize();
+  dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
+  dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
+ }
  WarpPulseGpuConstants patched = constants;
- const uint32_t hasMv = (patched.extentPad[2] & 1u);
+ const uint32_t hasMv = (patched.extentPad[2] & 9u);
  const uint32_t hasUi = (res.ui != nullptr) ? 2u : 0u;
- patched.extentPad[2] = hasMv | hasUi | (impl_->scatterGen << 16);
+ patched.extentPad[0] = dispX;
+ patched.extentPad[1] = dispY;
+ patched.extentPad[2] = hasMv | hasUi | 4u | (impl_->scatterGen << 16);
  std::memcpy(impl_->cbMapped + static_cast<size_t>(slot) * Impl::kCbStride,
  &patched, sizeof(patched));
  const UINT scatterElems = impl_->scatterElemsCount;
@@ -956,32 +1028,15 @@ void D3D12WarpPulseBackend::Dispatch(WarpPass pass,
    pt.stg->Map(0, nullptr, reinterpret_cast<void**>(&pt.stgMapped));
    pt.w = w; pt.h = h; pt.pitch = pitch; pt.state = D3D12_RESOURCE_STATE_COPY_DEST;
   }
-  if (pt.stgMapped) {
-   const auto* srcBytes = reinterpret_cast<const uint8_t*>(img->raw().data());
-   if (static_cast<size_t>(w) * h >= 65536u && h >= 4u) {
-    const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-    const uint32_t chunk = (h + nt - 1u) / nt;
-    std::vector<std::thread> workers;
-    workers.reserve(nt);
-    for (uint32_t t = 0; t < nt; ++t) {
-     const uint32_t y0 = t * chunk;
-     const uint32_t y1 = std::min(h, y0 + chunk);
-     if (y0 >= y1) break;
-     workers.emplace_back([&, y0, y1]() {
-      for (uint32_t y = y0; y < y1; ++y) {
-       std::memcpy(pt.stgMapped + static_cast<size_t>(y) * pt.pitch,
-                   srcBytes + static_cast<size_t>(y) * rowBytes, rowBytes);
-      }
-     });
-    }
-    for (auto& th : workers) th.join();
-   } else {
-    for (uint32_t y = 0; y < h; ++y) {
-     std::memcpy(pt.stgMapped + static_cast<size_t>(y) * pt.pitch,
-                 srcBytes + static_cast<size_t>(y) * rowBytes, rowBytes);
-    }
+ if (pt.stgMapped) {
+  const auto* srcBytes = reinterpret_cast<const uint8_t*>(img->raw().data());
+  ParallelForRows(h, static_cast<size_t>(w) * h, [&](uint32_t y0, uint32_t y1) {
+   for (uint32_t y = y0; y < y1; ++y) {
+    std::memcpy(pt.stgMapped + static_cast<size_t>(y) * pt.pitch,
+                srcBytes + static_cast<size_t>(y) * rowBytes, rowBytes);
    }
-  }
+  });
+ }
   if (pt.state != D3D12_RESOURCE_STATE_COPY_DEST) {
    impl_->Transition(pt.tex.Get(), pt.state, D3D12_RESOURCE_STATE_COPY_DEST);
    pt.state = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -1088,16 +1143,7 @@ void D3D12WarpPulseBackend::Dispatch(WarpPass pass,
  D3D12_GPU_DESCRIPTOR_HANDLE uavBase = srvBase;
  uavBase.ptr += static_cast<SIZE_T>(8u) * impl_->descInc;
  impl_->cmdList->SetComputeRootDescriptorTable(2, uavBase);
- {
-  uint32_t dispX = std::max(1u, grid.x);
-  uint32_t dispY = std::max(1u, grid.y);
-  if (pass == WarpPass::Pass0_DepthScatter) {
-   const uint32_t wg = warp_ref::workgroupSize();
-   dispX = std::min(dispX, std::max(1u, (constants.outAndDepthDim[2] + wg - 1u) / wg));
-   dispY = std::min(dispY, std::max(1u, (constants.outAndDepthDim[3] + wg - 1u) / wg));
-  }
-  impl_->cmdList->Dispatch(dispX, dispY, 1u);
- }
+ impl_->cmdList->Dispatch(dispX, dispY, 1u);
  const bool needReadback = (pass != WarpPass::Pass0_DepthScatter && res.output != nullptr);
  if (needReadback) {
   impl_->Transition(impl_->dispOut.tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1129,27 +1175,11 @@ void D3D12WarpPulseBackend::Dispatch(WarpPass pass,
  if (needReadback && impl_->dispOut.stgMapped != nullptr) {
   const uint8_t* mapped = impl_->dispOut.stgMapped;
   const size_t rowBytes = static_cast<size_t>(outW) * sizeof(warp_ref::Float4);
-  if (static_cast<size_t>(outW) * outH >= 65536u && outH >= 4u) {
-   const uint32_t nt = std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
-   const uint32_t chunk = (outH + nt - 1u) / nt;
-   std::vector<std::thread> workers;
-   workers.reserve(nt);
-   for (uint32_t t = 0; t < nt; ++t) {
-    const uint32_t y0 = t * chunk;
-    const uint32_t y1 = std::min(outH, y0 + chunk);
-    if (y0 >= y1) break;
-    workers.emplace_back([&, y0, y1]() {
-     for (uint32_t y = y0; y < y1; ++y) {
-      std::memcpy(&res.output->at(0, y), mapped + static_cast<size_t>(y) * outPitch, rowBytes);
-     }
-    });
-   }
-   for (auto& th : workers) th.join();
-  } else {
-   for (uint32_t y = 0; y < outH; ++y) {
+  ParallelForRows(outH, static_cast<size_t>(outW) * outH, [&](uint32_t y0, uint32_t y1) {
+   for (uint32_t y = y0; y < y1; ++y) {
     std::memcpy(&res.output->at(0, y), mapped + static_cast<size_t>(y) * outPitch, rowBytes);
    }
-  }
+  });
  }
 }
 }

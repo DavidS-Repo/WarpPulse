@@ -1,12 +1,14 @@
 #include "warppulse_backend_d3d12.h"
 #include "warppulse_runtime_adapter.h"
 #include "warppulse_arch.h"
+#include "warppulse_thread_pool.h"
 #include <algorithm>
 #include <chrono>
+#include <emmintrin.h>
 #include <memory>
 #include <cstring>
 #include <cstdio>
-#include <thread>
+#include <smmintrin.h>
 #include <vector>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -43,7 +45,6 @@ WP_AMD_API const char* WarpPulseAmd_GetArchName() {
 WP_AMD_API uint32_t WarpPulseAmd_GetWaveSize() {
     return g_backend ? warppulse::wrapper::waveSizeFor(g_backend->arch()) : 0u;
 }
-
 WP_AMD_API double WarpPulseAmd_Warp(uint32_t w, uint32_t h,
     const float* depth, const warppulse::warp_ref::Float4* hudless,
     const warppulse::warp_ref::Float4* ui, const uint8_t* mask,
@@ -84,7 +85,6 @@ WP_AMD_API double WarpPulseAmd_Warp(uint32_t w, uint32_t h,
     return g_last_ms;
 }
 WP_AMD_API double WarpPulseAmd_LastMs() { return g_last_ms; }
-
 namespace {
 struct GpuState {
     ComPtr<ID3D12CommandAllocator> alloc;
@@ -120,7 +120,6 @@ bool GpuInit(uint32_t w, uint32_t h) {
     };
     if (!SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_gpu.alloc))) ||
         !SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_gpu.alloc.Get(), nullptr, IID_PPV_ARGS(&g_gpu.cmd)))) { std::fprintf(stderr, "GpuInit: create alloc/cmd failed\n"); g_gpu.dead = true; return false; }
-
     if (!SUCCEEDED(g_gpu.cmd->Close())) { std::fprintf(stderr, "GpuInit: initial Close failed\n"); g_gpu.dead = true; return false; }
     if (!SUCCEEDED(g_gpu.alloc->Reset())) { std::fprintf(stderr, "GpuInit: alloc Reset failed\n"); g_gpu.dead = true; return false; } if (!SUCCEEDED(g_gpu.cmd->Reset(g_gpu.alloc.Get(), nullptr))) { std::fprintf(stderr, "GpuInit: cmd Reset failed\n"); g_gpu.dead = true; return false; }
     auto upload = [&](DXGI_FORMAT fmt, UINT bpp, const void* src, ComPtr<ID3D12Resource>& tex) -> bool {
@@ -224,7 +223,6 @@ WP_AMD_API double WarpPulseAmd_WarpGpu(uint32_t w, uint32_t h, const float* matA
     g_gpu.dead = true;
     return -1.0;
 }
-
 namespace {
 struct AsyncSlot {
     ComPtr<ID3D12CommandAllocator> alloc;
@@ -330,7 +328,6 @@ WP_AMD_API double WarpPulseAmd_WarpGpuAsync(uint32_t w, uint32_t h, const float*
     if (EnvPhase()) std::fprintf(stderr, "async submit: %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sub).count());
     return harvest;
 }
-
 namespace {
 struct FrameState {
     ComPtr<ID3D12CommandAllocator> alloc;
@@ -436,38 +433,27 @@ WP_AMD_API double WarpPulseAmd_WarpFrame(uint32_t w, uint32_t h,
     if (!g_backend || !g_backend->isAvailable() || !colorBGRA || !depth || !matA || !matB || !outBGRA) return -1.0;
     if (!FrameInit(w, h)) return -1.0;
     using namespace warppulse;
-
     const float inv255 = 1.0f / 255.0f;
-    const uint32_t nt = (static_cast<size_t>(w) * h >= 65536u && h >= 4u)
-        ? std::min<uint32_t>(8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency())) : 1u;
+    const __m128 vInv255 = _mm_set1_ps(inv255);
     auto convertIn = [&](uint32_t y0, uint32_t y1) {
         for (uint32_t y = y0; y < y1; ++y) {
             auto* dstRow = reinterpret_cast<float*>(g_frame.hudMapped + static_cast<size_t>(y) * g_frame.hudPitch);
             const uint8_t* srcRow = colorBGRA + static_cast<size_t>(y) * w * 4;
             for (uint32_t x = 0; x < w; ++x) {
-                dstRow[x * 4 + 0] = srcRow[x * 4 + 2] * inv255;
-                dstRow[x * 4 + 1] = srcRow[x * 4 + 1] * inv255;
-                dstRow[x * 4 + 2] = srcRow[x * 4 + 0] * inv255;
-                dstRow[x * 4 + 3] = srcRow[x * 4 + 3] * inv255;
+                const uint8_t* p = srcRow + x * 4;
+                const uint32_t bgra = static_cast<uint32_t>(p[2]) |
+                                      (static_cast<uint32_t>(p[1]) << 8) |
+                                      (static_cast<uint32_t>(p[0]) << 16) |
+                                      (static_cast<uint32_t>(p[3]) << 24);
+                const __m128i u8 = _mm_cvtsi32_si128(static_cast<int>(bgra));
+                const __m128 f4 = _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(u8)), vInv255);
+                _mm_storeu_ps(dstRow + x * 4, f4);
             }
             std::memcpy(g_frame.depthMapped + static_cast<size_t>(y) * g_frame.depthPitch,
                         depth + static_cast<size_t>(y) * w, static_cast<size_t>(w) * sizeof(float));
         }
     };
-    if (nt > 1u) {
-        std::vector<std::thread> workers;
-        workers.reserve(nt);
-        const uint32_t chunk = (h + nt - 1u) / nt;
-        for (uint32_t t = 0; t < nt; ++t) {
-            const uint32_t y0 = t * chunk;
-            const uint32_t y1 = std::min(h, y0 + chunk);
-            if (y0 >= y1) break;
-            workers.emplace_back(convertIn, y0, y1);
-        }
-        for (auto& th : workers) th.join();
-    } else {
-        convertIn(0u, h);
-    }
+    warppulse::wrapper::ParallelForRows(h, static_cast<size_t>(w) * h, convertIn);
     if (!SUCCEEDED(g_frame.alloc->Reset()) || !SUCCEEDED(g_frame.cmd->Reset(g_frame.alloc.Get(), nullptr))) {
         g_frame.dead = true; return -1.0;
     }
@@ -518,32 +504,30 @@ WP_AMD_API double WarpPulseAmd_WarpFrame(uint32_t w, uint32_t h,
     ID3D12CommandList* l[1] = {g_frame.cmd.Get()};
     g_backend->commandQueue()->ExecuteCommandLists(1, l);
     if (!g_backend->WaitForGpu() || !ok) { g_frame.dead = true; return -1.0; }
+    const __m128 vZero = _mm_setzero_ps();
+    const __m128 vOne = _mm_set1_ps(1.0f);
+    const __m128 v255 = _mm_set1_ps(255.0f);
     auto convertOut = [&](uint32_t y0, uint32_t y1) {
         for (uint32_t y = y0; y < y1; ++y) {
-            const auto* row = reinterpret_cast<const warppulse::warp_ref::Float4*>(g_frame.outRbMapped + static_cast<size_t>(y) * g_frame.outRbPitch);
+            const auto* row = reinterpret_cast<const float*>(g_frame.outRbMapped + static_cast<size_t>(y) * g_frame.outRbPitch);
             uint8_t* oRow = outBGRA + static_cast<size_t>(y) * w * 4;
             for (uint32_t x = 0; x < w; ++x) {
-                oRow[x * 4 + 0] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, row[x].b)) * 255.0f);
-                oRow[x * 4 + 1] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, row[x].g)) * 255.0f);
-                oRow[x * 4 + 2] = static_cast<uint8_t>(std::max(0.0f, std::min(1.0f, row[x].r)) * 255.0f);
-                oRow[x * 4 + 3] = 255;
+                __m128 rgba = _mm_loadu_ps(row + x * 4);
+                rgba = _mm_min_ps(_mm_max_ps(rgba, vZero), vOne);
+                rgba = _mm_mul_ps(rgba, v255);
+                const __m128i i32 = _mm_cvttps_epi32(rgba);
+                const __m128i i16 = _mm_packus_epi32(i32, i32);
+                const __m128i u8 = _mm_packus_epi16(i16, i16);
+                const uint32_t packed = static_cast<uint32_t>(_mm_cvtsi128_si32(u8));
+                uint8_t* p = oRow + x * 4;
+                p[0] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+                p[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+                p[2] = static_cast<uint8_t>(packed & 0xFFu);
+                p[3] = 255u;
             }
         }
     };
-    if (nt > 1u) {
-        std::vector<std::thread> workers;
-        workers.reserve(nt);
-        const uint32_t chunk = (h + nt - 1u) / nt;
-        for (uint32_t t = 0; t < nt; ++t) {
-            const uint32_t y0 = t * chunk;
-            const uint32_t y1 = std::min(h, y0 + chunk);
-            if (y0 >= y1) break;
-            workers.emplace_back(convertOut, y0, y1);
-        }
-        for (auto& th : workers) th.join();
-    } else {
-        convertOut(0u, h);
-    }
+    warppulse::wrapper::ParallelForRows(h, static_cast<size_t>(w) * h, convertOut);
     UINT64 vals[2] = {}; void* qm = nullptr;
     D3D12_RANGE qr{0, sizeof(vals)};
     if (SUCCEEDED(g_frame.qReadback->Map(0, &qr, &qm)) && qm) {

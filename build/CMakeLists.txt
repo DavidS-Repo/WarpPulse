@@ -366,15 +366,24 @@ foreach(ARCH ${WARPPULSE_ARCH_VARIANTS})
     endforeach()
 endforeach()
 foreach(SNAME ${WARPPULSE_SHADER_NAMES})
+    set(SH_SRC "${WARPPULSE_SHADER_DIR}/${SNAME}.hlsl")
+    set(SH_DXIL "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.dxil")
+    set(SH_SPV  "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.spv")
     add_custom_command(
-        OUTPUT "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.dxil" "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.spv"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WARPPULSE_SHADER_OUT_DIR}/gfx12/${SNAME}.dxil" "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.dxil"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WARPPULSE_SHADER_OUT_DIR}/gfx12/${SNAME}.spv" "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.spv"
-        DEPENDS "${WARPPULSE_SHADER_OUT_DIR}/gfx12/${SNAME}.dxil" "${WARPPULSE_SHADER_OUT_DIR}/gfx12/${SNAME}.spv"
-        COMMENT "Copying gfx12 ${SNAME} -> generic root"
+        OUTPUT "${SH_DXIL}"
+        COMMAND "${DXC_EXECUTABLE}" -O3 -T cs_6_6 -E main -D WARPPULSE_ARCH_GENERIC -D WARPPULSE_WG=16 -I "${WARPPULSE_SHADER_DIR}" -Fo "${SH_DXIL}" "${SH_SRC}"
+        DEPENDS "${SH_SRC}" "${WARPPULSE_SHADER_DIR}/warppulse_common.hlsli"
+        COMMENT "Compiling ${SNAME}.hlsl -> DXIL cs_6_6 (generic)"
         VERBATIM
     )
-    list(APPEND WARPPULSE_SHADER_OUTPUTS "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.dxil" "${WARPPULSE_SHADER_OUT_DIR}/${SNAME}.spv")
+    add_custom_command(
+        OUTPUT "${SH_SPV}"
+        COMMAND "${DXC_EXECUTABLE}" -O3 -spirv -fspv-use-unknown-image-format -fspv-target-env=vulkan1.2 -fvk-b-shift 0 0 -fvk-t-shift 1 0 -fvk-u-shift 8 0 -T cs_6_6 -E main -D WARPPULSE_ARCH_GENERIC -D WARPPULSE_WG=16 -I "${WARPPULSE_SHADER_DIR}" -Fo "${SH_SPV}" "${SH_SRC}"
+        DEPENDS "${SH_SRC}" "${WARPPULSE_SHADER_DIR}/warppulse_common.hlsli"
+        COMMENT "Compiling ${SNAME}.hlsl -> SPIR-V vulkan1.2 (generic)"
+        VERBATIM
+    )
+    list(APPEND WARPPULSE_SHADER_OUTPUTS "${SH_DXIL}" "${SH_SPV}")
 endforeach()
 set(WARPPULSE_ARCH_MANIFEST "${WARPPULSE_SHADER_OUT_DIR}/arch_manifest.json")
 add_custom_command(
